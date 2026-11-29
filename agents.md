@@ -5,6 +5,39 @@
 
 ---
 
+## 2026.11.29 — 第七十一階段：IPv4-mapped IPv6 不再繞過 SSRF 封鎖
+
+> 接續同日第七十階段；本輪以真實 `src/safe-fetch.js`、ephemeral loopback HTTP 與可控 DNS／HTTP transport，修正可用 IPv4-mapped IPv6 十六進位寫法存取本機服務的 SSRF 繞過。版本維持 `2026.8.7`。
+
+### 症狀與重現
+- `isDisallowedIp()` 原本只把 dotted 形式的 `::ffff:127.0.0.1` 轉回 IPv4；WHATWG `URL` 會把它正規化成 `[::ffff:7f00:1]`，因此真正進入 policy 的是過濾器未識別的十六進位 mapped form。
+- `safeFetchText('http://[::ffff:127.0.0.1]:<port>/')` 在修正前可向只綁 `127.0.0.1` 的 ephemeral server 發出 GET 並讀回 `local-secret`；等價的 `[::ffff:7f00:1]` 與展開形式也正規化成同一主機。
+- 注入回傳 `::ffff:7f00:1` 的 DNS lookup 時，修正前同樣會呼叫 `http.request`，代表問題不只在 URL literal，也會穿過 DNS-result validation。
+- 正式 callers 為 `src/server.js` 的 `runBrowserUseOperation()` 與 `fetchReadablePageText()`；兩者都依賴 `safe-fetch.js` 的 public-address gate。
+
+### 修正：先 canonicalize，再套用 IPv4 與 IPv6 範圍
+- 新增 `normalizeIpForPolicy()`：合法 IPv6 先經內建 `URL` parser canonicalize，再把 canonical `::ffff:<high>:<low>` 解碼為 dotted IPv4，統一沿用既有 IPv4 denied ranges。
+- public mapped address（例如 `::ffff:808:808` → `8.8.8.8`）仍可通過；一般 public IPv6 與既有 IPv4 行為不變。
+- IPv6 policy 改以數值遮罩處理 ULA `fc00::/7`、link-local `fe80::/10`、multicast `ff00::/8` 與 documentation `2001:db8::/32`，另封鎖 reserved `::/8`。
+- `fc::1`／`fd::1` 並非壓縮後的 ULA，而是 reserved `::/8` 內的 `00fc::1`／`00fd::1`；本輪依實際 canonical 結果修正判斷前提，不以錯誤範圍推定安全。
+- `::7f00:1`／`::a00:1` 等 IPv4-compatible 形式於本機 transport probe 都是 `ENETUNREACH`、未產生 HTTP request，因此不宣稱為已重現的 SSRF 路徑；現在依 reserved policy 一併拒絕。
+- URL credentials、protocol 限制、redirect 重驗、DNS pinning、total timeout、external abort 與 response byte limit 均未改動。
+
+### 測試與驗收
+- `test/safe-fetch.test.js` 由 9 項增為 11 項：新增 mapped loopback literal 在真實 ephemeral server 前零請求，以及 mapped private DNS result 不得啟動 HTTP transport；既有 direct-IP／URL、DNS timeout／abort／late-result、pinned lookup 與正常回應測試全部保留。
+- 回歸加入而尚未修正時，第一項直接以 `::ffff:7f00:1` 重現 `false !== true`；實際 loopback probe 亦取得本機回應，DNS probe 的 request count 為 1。修正後 focused **11／11**。
+- 3 個突變探針全數被攔下：略過 IPv6 canonicalization／mapped decoding、把 reserved 檢查從 `::/8` 縮成 `::/16`、以及誤封所有 IPv4-mapped address。每個探針都在 `finally` 還原 production bytes。
+- `npm test`：27 個 JS 語法、**74 支測試檔**與 server smoke 全綠；safe-fetch 為 11／11，最終 `meta/diagnostics、local token 與跨來源拒絕` 冒煙通過。
+- 本輪未啟動真實 backend session、PowerShell、外掛、安裝或提權，也未讀寫使用者真實 APPDATA；loopback server 只使用隨機 ephemeral port 與合成回應。
+- `src/safe-fetch.js` SHA256 `98cb76825f66bf356bb3a32aea0933fccb04a74ba6e20986863804fb6b65d9a8`；`test/safe-fetch.test.js` `111e0fe9fed33e60815f53c00863a914652b068b93d39a56c9049f3e141d1932`。
+
+### 尚未完成
+- 本輪為 policy 與 transport-boundary 驗證，未做雙機、UAC elevated process-tree、Vision 或乾淨 Windows EXE 實機驗收。
+- Browser 靜止畫面輪詢仍會實際截圖；`task.logs` 保留政策未觸及。
+- peer 已接受工作的撤銷仍需協定支援；自訂 DNS lookup 忽略 signal 時，只能保證呼叫端準時結束與晚到結果不建立後續 HTTP request。
+
+---
+
 ## 2026.11.28 — 第七十階段：不可讀的復原 sidecar 不再被保存與清除
 
 > 接續同日第六十九階段；本輪以真實 `src/server.js`、真實 Express HTTP harness 與記憶體檔案系統，修正 `running-task.jsonl` 讀取失敗時仍 reconcile、保存較不完整的狀態並刪除尚未復原資料的缺陷。版本維持 `2026.8.7`。

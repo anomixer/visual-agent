@@ -10,12 +10,16 @@ let passed = 0;
 for (const ip of [
     '0.0.0.1', '10.0.0.1', '100.64.0.1', '127.0.0.1', '169.254.169.254',
     '172.16.0.1', '192.168.1.1', '198.18.0.1', '224.0.0.1', '255.255.255.255',
-    '::', '::1', 'fc00::1', 'fe80::1', 'ff02::1', '2001:db8::1', '::ffff:127.0.0.1',
+    '::', '::1', 'fc00::1', 'fc::1', 'fd::1', 'fe80::1', 'ff02::1', '2001:db8::1',
+    '::ffff:127.0.0.1', '::ffff:7f00:1', '0:0:0:0:0:FFFF:7F00:1',
+    '::ffff:a00:1', '::ffff:192.168.1.1', '::7f00:1', '::a00:1', '::808:808',
 ]) {
     assert.equal(isDisallowedIp(ip), true, ip);
 }
 assert.equal(isDisallowedIp('8.8.8.8'), false);
 assert.equal(isDisallowedIp('2001:4860:4860::8888'), false);
+assert.equal(isDisallowedIp('::ffff:808:808'), false);
+assert.equal(isDisallowedIp('0:0:0:0:0:FFFF:0808:0808'), false);
 passed++;
 
 assert.throws(() => parsePublicHttpUrl('file:///C:/Windows/win.ini'));
@@ -23,6 +27,15 @@ assert.throws(() => parsePublicHttpUrl('http://user:pass@example.com'));
 assert.throws(() => parsePublicHttpUrl('http://127.0.0.1'));
 assert.throws(() => parsePublicHttpUrl('http://2130706433'));
 assert.throws(() => parsePublicHttpUrl('http://[::1]'));
+assert.throws(() => parsePublicHttpUrl('http://[fc::1]'));
+assert.throws(() => parsePublicHttpUrl('http://[fd::1]'));
+assert.throws(() => parsePublicHttpUrl('http://[::7f00:1]'));
+assert.throws(() => parsePublicHttpUrl('http://[::ffff:127.0.0.1]'));
+assert.throws(() => parsePublicHttpUrl('http://[::ffff:7f00:1]'));
+assert.throws(() => parsePublicHttpUrl('http://[0:0:0:0:0:FFFF:7F00:1]'));
+assert.throws(() => parsePublicHttpUrl('http://[::ffff:a00:1]'));
+assert.equal(parsePublicHttpUrl('http://[::ffff:808:808]/').hostname, '[::ffff:808:808]');
+assert.equal(parsePublicHttpUrl('http://[2001:4860:4860::8888]/').hostname, '[2001:4860:4860::8888]');
 assert.equal(parsePublicHttpUrl('https://example.com/path').hostname, 'example.com');
 passed++;
 
@@ -52,6 +65,48 @@ function withGuard(promise, ms = 500) {
     passed++;
     await assert.rejects(() => safeFetchText('http://169.254.169.254/latest/meta-data'), /blocked/);
     passed++;
+
+    let loopbackRequestCount = 0;
+    const loopbackServer = http.createServer((req, res) => {
+        loopbackRequestCount += 1;
+        res.setHeader('Connection', 'close');
+        res.end('local-secret');
+    });
+    await new Promise((resolve, reject) => {
+        loopbackServer.once('error', reject);
+        loopbackServer.listen(0, '127.0.0.1', resolve);
+    });
+    try {
+        const { port } = loopbackServer.address();
+        await assert.rejects(
+            withGuard(safeFetchText(`http://[::ffff:7f00:1]:${port}/`, { timeoutMs: 500 }), 1000),
+            /blocked/,
+        );
+        assert.equal(loopbackRequestCount, 0, 'a mapped loopback literal must not reach the HTTP transport');
+        passed++;
+    } finally {
+        await new Promise((resolve) => loopbackServer.close(resolve));
+    }
+
+    let mappedDnsRequestCount = 0;
+    const originalMappedRequest = http.request;
+    http.request = () => {
+        mappedDnsRequestCount += 1;
+        throw new Error('private mapped DNS result must not start HTTP');
+    };
+    try {
+        await assert.rejects(
+            withGuard(safeFetchText('http://example.com', {
+                lookup: async () => [{ address: '::ffff:7f00:1', family: 6 }],
+                timeoutMs: 500,
+            }), 1000),
+            /private or non-routable/,
+        );
+        assert.equal(mappedDnsRequestCount, 0, 'a mapped private DNS result must not start HTTP');
+        passed++;
+    } finally {
+        http.request = originalMappedRequest;
+    }
 
     const hangingLookup = () => new Promise(() => {});
     const timeoutStarted = Date.now();

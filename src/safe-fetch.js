@@ -15,10 +15,19 @@ function inIpv4Range(value, base, prefix) {
     return ((value & mask) >>> 0) === ((ipv4Number(base) & mask) >>> 0);
 }
 
+function normalizeIpForPolicy(ip = '') {
+    const normalized = String(ip || '').trim().toLowerCase();
+    if (net.isIP(normalized) !== 6) return normalized;
+    const canonical = new URL(`http://[${normalized}]/`).hostname.slice(1, -1);
+    const mapped = canonical.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+    if (!mapped) return canonical;
+    const high = parseInt(mapped[1], 16);
+    const low = parseInt(mapped[2], 16);
+    return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
+}
+
 function isDisallowedIp(ip = '') {
-    let normalized = String(ip || '').trim().toLowerCase();
-    const mapped = normalized.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
-    if (mapped) normalized = mapped[1];
+    const normalized = normalizeIpForPolicy(ip);
     if (net.isIP(normalized) === 4) {
         const value = ipv4Number(normalized);
         return [
@@ -29,12 +38,12 @@ function isDisallowedIp(ip = '') {
         ].some(([base, prefix]) => inIpv4Range(value, base, prefix));
     }
     if (net.isIP(normalized) === 6) {
-        return normalized === '::'
-            || normalized === '::1'
-            || /^f[cd][0-9a-f]{2}:/.test(normalized)
-            || /^fe[89ab][0-9a-f]:/.test(normalized)
-            || /^ff[0-9a-f]{2}:/.test(normalized)
-            || /^2001:0?db8:/.test(normalized);
+        const firstHextet = parseInt(normalized.split(':', 1)[0] || '0', 16);
+        return firstHextet <= 0xff
+            || (firstHextet & 0xfe00) === 0xfc00
+            || (firstHextet & 0xffc0) === 0xfe80
+            || (firstHextet & 0xff00) === 0xff00
+            || normalized.startsWith('2001:db8:');
     }
     return true;
 }
