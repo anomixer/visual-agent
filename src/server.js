@@ -18,6 +18,7 @@ if (!fs.existsSync(visualAgentDir)) {
     fs.mkdirSync(visualAgentDir, { recursive: true });
 }
 const appDataBrowserDir = path.join(visualAgentDir, 'playwright-browsers');
+const CODING_DELEGATE_CONFIG = path.join(visualAgentDir, 'coding-delegate.json');
 if (!process.env.PLAYWRIGHT_BROWSERS_PATH) {
     process.env.PLAYWRIGHT_BROWSERS_PATH = appDataBrowserDir;
 }
@@ -69,6 +70,14 @@ const debugLogStore = require('./debug-log');
 const { extractActionsFromReply, parseActionArg, parseBrowserUseMode } = require('./agent/actions');
 const { AgentConsentStore, isSystemChangingAction } = require('./agent/consent');
 const { AgentLoopBudget } = require('./agent/loop-budget');
+// 外部 coding CLI 委派（claude / codex），見 src/coding-delegate.js。
+const {
+    parseCodingChatCommand,
+    handleCodingChatCommand,
+    runCodingDelegation,
+    formatCodingDelegationReply,
+    getCodingAgentsSnapshot,
+} = require('./coding-delegate');
 // 軟體推薦 prompt 註解（自 /api/chat handler 抽出，見 src/agent/prompts.js）。
 const { buildRecommendationPromptNotes } = require('./agent/prompts');
 // SOP 模板與 GitHub asset 排序（自本檔抽出，見 src/agent/sop-templates.js）。
@@ -165,6 +174,7 @@ if (!fs.existsSync(PLUGINS_DIR)) fs.mkdirSync(PLUGINS_DIR, { recursive: true });
 if (!fs.existsSync(EXPS_DIR)) fs.mkdirSync(EXPS_DIR, { recursive: true });
 cleanupStaleAtomicTempFiles(visualAgentDir, 'remote-profile.json');
 cleanupStaleAtomicTempFiles(visualAgentDir, 'tasks.json');
+cleanupStaleAtomicTempFiles(visualAgentDir, 'coding-delegate.json');
 
 function buildDefaultRemoteProfile() {
     const machineName = process.env.COMPUTERNAME || os.hostname() || 'AI-PC';
@@ -4147,6 +4157,15 @@ app.get('/api/task/:taskId/status', (req, res) => {
 
     res.json({ success: true, task });
 });
+// GET /api/coding/agents 查詢外部 coding CLI 的偵測結果與委派設定
+app.get('/api/coding/agents', (req, res) => {
+    try {
+        res.json({ success: true, ...getCodingAgentsSnapshot({ configPath: CODING_DELEGATE_CONFIG }) });
+    } catch (error) {
+        fileLog(`Coding agent snapshot failed: ${error.message}`);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
 // POST /api/chat 處理對話輸入（LLM 優先，fallback 到關鍵字比對）
 app.get('/api/agent-status/:runId', (req, res) => {
     pruneAgentRunStatuses();
@@ -4215,6 +4234,38 @@ app.post('/api/chat', async (req, res) => {
             sopAction: sop?.recommendedAction || '',
         });
     };
+    // 確定性的 coding CLI 前門：!cli 不必經過小型本地模型，也不會載入 SOP 或探測系統。
+    if (!approvedActionString) {
+        const codingCommand = parseCodingChatCommand(requestedMessage);
+        if (codingCommand) {
+            try {
+                const codingResult = await handleCodingChatCommand({
+                    command: codingCommand,
+                    locale,
+                    configPath: CODING_DELEGATE_CONFIG,
+                    signal: chatAbortController.signal,
+                });
+                if (chatAbortController.signal.aborted) return;
+                return res.json({
+                    success: true,
+                    reply: codingResult.reply,
+                    suggestions: [],
+                    task: false,
+                    llmUsed: false,
+                    coding: codingResult.coding,
+                });
+            } catch (codingError) {
+                if (chatAbortController.signal.aborted) return;
+                fileLog(`Coding chat command failed: ${codingError.message}`);
+                return res.json({
+                    success: false,
+                    error: locale === 'en-US'
+                        ? `Coding command failed: ${codingError.message}`
+                        : `Coding 指令執行失敗：${codingError.message}`,
+                });
+            }
+        }
+    }
     if (!approvedActionString && /(執行|開始|安裝|run|start|execute|install)/i.test(message)) {
         const pendingBrowserInstall = [...todoList].reverse().find((task) =>
             String(task.skillId || '') === 'install_playwright_chromium'
@@ -4762,6 +4813,35 @@ ${onDemandGuidance || '(no direct skill/sop match)'}
                                     : `無法切換模型至 ${nameMatch[1]}：${err.message}`
                             );
                         }
+                    }
+                }
+
+                if (command === 'DELEGATE_CODE') {
+                    const cliId = parseActionArg(actionStr, 'cli');
+                    const workspaceArg = parseActionArg(actionStr, 'workspace');
+                    const codingMode = parseActionArg(actionStr, 'mode').toLowerCase() === 'edit' ? 'edit' : 'readonly';
+                    const codingPrompt = parseActionArg(actionStr, 'prompt') || String(researchIntentMessage || '').trim();
+                    try {
+                        const codingResult = await runCodingDelegation({
+                            agentId: cliId,
+                            workspace: workspaceArg,
+                            prompt: codingPrompt,
+                            mode: codingMode,
+                            locale,
+                            configPath: CODING_DELEGATE_CONFIG,
+                            signal: chatAbortController.signal,
+                        });
+                        if (chatAbortController.signal.aborted) return;
+                        hasActionTaken = true;
+                        actionSummaries.push(formatCodingDelegationReply(codingResult, locale || 'zh-TW'));
+                    } catch (codingError) {
+                        // 委派失敗也要變成可讀回覆，不能讓已批准的請求整體變成 500。
+                        fileLog(`DELEGATE_CODE failed: ${codingError.message}`);
+                        actionSummaries.push(
+                            locale === 'en-US'
+                                ? `Coding delegation failed: ${codingError.message}`
+                                : `Coding 委派失敗：${codingError.message}`
+                        );
                     }
                 }
 

@@ -139,9 +139,12 @@ function createMemoryFs(root, deny, clock = () => Date.now()) {
     };
 }
 
-function createChatHarness({ seedFiles = {}, seedDirs = [], playwright, executor, sops, initialWriteFailure = null, initialReadFailure = null } = {}) {
+function createChatHarness({ seedFiles = {}, seedDirs = [], playwright, executor, sops, codingDelegate = null, initialWriteFailure = null, initialReadFailure = null } = {}) {
     assert.ok(initialWriteFailure === null || typeof initialWriteFailure === 'function');
     assert.ok(initialReadFailure === null || typeof initialReadFailure === 'function');
+    assert.ok(codingDelegate === null || (typeof codingDelegate === 'object'
+        && typeof codingDelegate.handleCodingChatCommand === 'function'
+        && typeof codingDelegate.runCodingDelegation === 'function'));
     assert.ok(Array.isArray(seedDirs));
     const sandboxRoot = path.join(ROOT, 'test', `.chat-harness-${crypto.randomUUID()}`);
     const violations = [];
@@ -343,7 +346,8 @@ function createChatHarness({ seedFiles = {}, seedDirs = [], playwright, executor
     const realFiles = new Set([
         SERVER,
         ...['pure.js', 'local-api-security.js', 'native-dialogs.js', 'task-run-log.js', 'remote-ai-queue.js', 'remote-profile.js', 'atomic-temp.js', 'agent/actions.js', 'agent/consent.js',
-            'agent/loop-budget.js', 'agent/prompts.js', 'agent/sop-templates.js', 'llm/protocol.js'].map((file) => path.join(ROOT, 'src', file)),
+            'agent/loop-budget.js', 'agent/prompts.js', 'agent/sop-templates.js', 'llm/protocol.js',
+            'coding-cli.js', 'coding-delegate.js'].map((file) => path.join(ROOT, 'src', file)),
     ]);
     const injected = new Map([
         ['express', express], ['path', path], ['fs', memory.api], ['crypto', crypto],
@@ -377,6 +381,8 @@ function createChatHarness({ seedFiles = {}, seedDirs = [], playwright, executor
         }],
         [path.join(ROOT, 'package.json'), JSON.parse(hostFs.readFileSync(path.join(ROOT, 'package.json'), 'utf8'))],
     ]);
+    // 委派模組會啟動外部子程序；HTTP 測試必須注入假模組，不能真的 spawn。
+    if (codingDelegate) injected.set(path.join(ROOT, 'src/coding-delegate.js'), codingDelegate);
     const cache = new Map();
     const sourceHashes = {};
     function load(file) {

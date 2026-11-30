@@ -7,7 +7,12 @@ const packageJson = require(path.join(root, 'package.json'));
 const tauriConfig = require(path.join(root, 'src-tauri', 'tauri.conf.json'));
 
 let passed = 0;
-assert.equal(tauriConfig.version, packageJson.version);
+// WiX 只接受 major ≤ 255，bundle 版本取曆法年份後兩碼（2026.8.7 → 26.8.7）；
+// App 顯示版本仍由 package.json 經 /api/meta 提供。
+const [calendarYear, minor, patch] = packageJson.version.split('.');
+const bundleMajor = Number(calendarYear.slice(-2));
+assert.ok(bundleMajor <= 255, `WiX major 必須 ≤ 255，實際為 ${bundleMajor}`);
+assert.equal(tauriConfig.version, `${calendarYear.slice(-2)}.${minor}.${patch}`);
 passed++;
 
 const csp = tauriConfig.app?.security?.csp || '';

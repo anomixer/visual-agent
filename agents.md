@@ -5,6 +5,54 @@
 
 ---
 
+## 2026.11.30 — 第七十九階段：Chat 前門 `!cli` 委派本機 coding CLI（claude / codex）改 repo
+
+> 接續同日第七十八階段；本輪依使用者指示「不是要做 claude code，是他能幫你去 call」實作外部 coding CLI 委派 MVP：Visual Agent 當協調者，把明確的工作交給已安裝的 coding CLI 在授權工作區內執行，回報 stdout 摘要與 `git status` 差異。版本維持 `2026.8.7`。
+
+### 定位與範圍
+- 不重寫 coding agent，也不內嵌模型；由 `/api/chat` 的確定性前門 `!cli` 或經 consent 批准的 `DELEGATE_CODE` 動作啟動外部 CLI。
+- 只有 `claude`（Claude Code）與 `codex`（Codex CLI）開放委派。`gemini` / `qwen` / `copilot` 只偵測陳列：它們的提示必須經 npm `.cmd` shim 以 argv 傳遞，無法安全引號化；`opencode` 的修改能力依賴它自己的 `opencode.jsonc`，不在本專案授權範圍，故一併排除。
+- 提示一律走 stdin：`claude -p --output-format json`、`codex exec - --json --sandbox read-only|workspace-write`。argv 只含靜態參數，`.cmd` 這類 shim 才能安全地以 `cmd.exe /d /s /c "<path>" <static args>` 啟動；使用者文字永不進入 cmd.exe。編輯模式僅在使用者明確要求（`!cli edit` 或批准的 `DELEGATE_CODE mode="edit"`）時開啟；沒有 permission-bypass / `--dangerously-bypass` / `--yolo` / `--auto`。
+
+### 新模組
+- `src/coding-cli.js`：CLI registry（`claude` + `codex` delegate:true、其餘附 `unsupportedReason`）、`defaultWhich`（win32 用 `where.exe`，其餘 `which`）、每支 CLI 60 秒偵測快取（`forceRefresh` 可繞過，`resetCodingAgentDetection` 供測試）、`buildCodingInvocation`（`.exe` 直接 spawn、`.cmd`/`.bat` 走 `cmd.exe /d /s /c`）、`listCodingAgents` / `detectCodingAgent`。
+- `src/coding-delegate.js`：`coding-delegate.json` 設定（預設關閉、未知鍵丟棄、tmp+rename 原子寫入、啟動時清理殘留 `.tmp`）、`validateWorkspacePath`、`parseCodingChatCommand`、`handleCodingChatCommand`、`runCodingDelegation`、`formatCodingDelegationReply`、`getCodingAgentsSnapshot`。
+
+### `!cli` 前門（不經 LLM、不載入 SOP）
+- 在 `/api/chat` 進入主要 `try` 之前、SOP 載入與 Browser/硬體分支之前攔截；`!cli` 只回 `{ success, reply, suggestions: [], task: false, llmUsed: false, coding }`。
+- 指令：`!cli`（狀態）、`!cli status`、`!cli set workspace <絕對路徑>`、`!cli set agent claude|codex`、`!cli run <指示>`（唯讀）、`!cli edit <指示>`（允許修改工作區，仍由使用者本人輸入）。只有一個已偵測代理時自動選用；多個時要求先指定。
+- 設定寫入失敗、工作區不合法、代理未安裝、提示為空或超過 16000 字元都以可讀的本地化字串回覆，不拋錯。
+
+### 工作區與執行邊界
+- 工作區必須是既有的絕對資料夾；拒絕 UNC、磁碟根目錄，以及位於 `SystemRoot`、`Program Files (x86)`、`ProgramData`、`APPDATA`、`LOCALAPPDATA` 之下（保護清單先於存在性檢查，錯誤原因更明確）。
+- 刻意不使用 `realpathSync`：測試 harness 會在任何未實作的 `fs` 屬性存取時直接失敗；symlink/junction 可繞過保護清單屬本輪已知限制。
+- 每個 CLI 呼叫有獨立 15 分鐘上限（可調，收斂在 1 秒至 60 分鐘），逾時或聊天 Stop 都以 `taskkill.exe /PID <pid> /T /F` 終止程序樹（非 win32 或 taskkill 失敗時退回 `child.kill()`）。結束後再跑 `git status --porcelain`，只回報相對執行前的差異行；不是 git repo 時明確標示未檢查。
+- stdout 上限 256 KiB 字元、stderr 64 KiB；優先解析 claude 的 `{ result }` 與 codex 的 JSONL 最終 agent message，解析不到才回退原始輸出尾段；回覆只截 4000 字元，stderr 僅在失敗時附上。
+
+### Consent 與 dispatcher
+- `src/agent/consent.js`：`SYSTEM_CHANGING_ACTION` 加入 `DELEGATE_CODE`；建立 pending 時從 actionString 解析並保存 `cli` / `workspace`（沿用 `parseActionArg`，`createPendingAgentAction` 不需改動），`toClient` 一併回傳；確認視窗顯示完整 ACTION，批准後忽略客戶端另送的訊息。
+- `src/server.js` dispatcher 新增 `command === 'DELEGATE_CODE'` 分支：以已批准的 `cli` / `workspace` / `mode` / `prompt` 呼叫 `runCodingDelegation`，沿用聊天 abort signal，成功或失敗都推入可讀摘要（失敗不得讓已批准請求變成 500）。
+- 新增 `GET /api/coding/agents`：回傳 6 支 CLI 的偵測結果、已設定工作區／代理、`canDelegate`。
+- `src/llm.js` 中英文 system prompt 各補一條 `DELEGATE_CODE` 用法，強調需使用者確認；`!cli` 仍是主要的確定性入口。
+
+### 測試與驗收
+- 新增 `test/coding-cli.test.js`（6 項）：registry 開放範圍、60 秒偵測快取與 `forceRefresh`、未知／探測失敗、readonly/edit 參數（claude `--permission-mode acceptEdits`、codex `--sandbox`）、`.cmd` 走 `cmd.exe` 且 argv 全靜態、缺少 profile 或執行檔時拋錯。
+- 新增 `test/coding-delegate.test.js`（16 項，真實模組 + 暫存目錄 + 假 `spawnImpl`/`which`）：`!cli` 語法、工作區七種拒絕原因、設定正規化與原子寫入＋失敗保留原檔＋無殘留 tmp、stdin 提示與 git 差異、codex shim、非零退出與 `error` 事件、逾時終止程序樹、abort、六種不 spawn 的拒絕、回覆本地化與 stderr、狀態／set／run／edit／自動選代理／snapshot。
+- 新增 `test/coding-chat-command.test.js`（6 項，真實 HTTP + 隔離 harness + 注入假 coding-delegate）：`!cli` 前門不呼叫 LLM 且帶 abort signal、一般聊天不受影響、前門拋錯回可讀錯誤、`DELEGATE_CODE` 先 pending 再以批准參數執行（不重呼 LLM）、批准的失敗委派回可讀回覆而非 500、`/api/coding/agents` 快照。
+- `test/helpers/chat-harness.js`：allowlist 加入 `coding-cli.js` / `coding-delegate.js`，新增 `codingDelegate` 注入（限制形狀）讓 HTTP 測試不會真的 spawn。
+- 修正 `test/release-config.test.js`：第七十八階段把 bundle 版本改為 `26.8.7` 後此檔仍斷言等於 `2026.8.7`，`npm test` 會在第一個失敗檔就中止；改為驗證 WiX 可接受的曆法後兩碼（`major ≤ 255`），全套測試才能實際跑完。
+- `npm test`：30 個 JS 語法、**83 支測試檔**與 server smoke（meta/diagnostics、local token 與跨來源拒絕）全綠。
+- `src/coding-cli.js` SHA256 `e09d34f911e8343246ef4a8109f4584a6de1cb833db3e76b58cb4e91047b8747`；`src/coding-delegate.js` `e331f736991e0dd7cf86dc60cb792bdcf9cdf8f68a62686b87e7a696a253f276`；`src/agent/consent.js` `61b392000a25fe0cd5b44ec84a0b86ac4c11980562841d0dc27b8a512308809f`；`src/server.js` `cd71632318b5b86af067180732cdee4eb41bb9dd491a71bf246db2047a94e9e8`；`src/llm.js` `50b34695ebed560e4e9b4d5b209e0a888661e947a50bf5f6894dc0ffedcc73b1`；`test/helpers/chat-harness.js` `760f2144550d8c06a4c8d42fa993a3787167eb35f04b561c062ba294f57f7fa2`；`test/coding-cli.test.js` `6255bb4364951e329dfae5f094b4e02d7411681a084f1ba9c271421c4fee724a`；`test/coding-delegate.test.js` `87b25358a3d6ce0d30503a04bdfa8d10b28fec3ae809a204325834bb16341e25`；`test/coding-chat-command.test.js` `a15c24340df56cee8664f993c9e30ab43873e9a6313a946750ce9dba130ab182`；`test/release-config.test.js` `aced09ca15239ab823cc5287e31e67786d5fa241024f0a7bfed919ba9b20be66`。
+
+### 尚未完成
+- 未以真實 `claude` / `codex` 執行端到端委派：每次呼叫都會啟動真實外部 CLI 並可能修改真實 repo，需使用者明確授權；本輪所有 spawn 都是假的。
+- 工作區驗證不做 `realpathSync`，symlink/junction 仍可能繞過保護清單；也沒有 UI 選擇器，只能以 `!cli set workspace` 設定。
+- `/api/diagnostics` 未彙整 coding 委派設定；前端尚無 `!cli` 說明或按鈕，只靠狀態回覆文字。
+- Gemini / Qwen / Copilot 未開放委派（argv 經 shim 不安全）；OpenCode 的修改能力依賴 `opencode.jsonc`，不在授權範圍。
+- 未做雙機、UAC elevated process-tree、Vision 或乾淨 Windows EXE 實機驗收；`task.logs` 保留政策仍未觸及，仍待使用者決定。
+
+---
+
 ## 2026.11.30 — 第七十八階段：Tauri bundle 版本改為 WiX 可接受的 26.8.7，MSI/NSIS 重新產出
 
 > 接續同日第七十七階段；本輪處理使用者要求重新產出 EXE 時發現的打包缺陷。版本號維持 `2026.8.7`（App 顯示版本不變），只調整 `src-tauri/tauri.conf.json` 的 bundle 版本。
