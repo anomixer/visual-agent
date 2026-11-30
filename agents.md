@@ -5,6 +5,32 @@
 
 ---
 
+## 2026.11.30 — 第七十八階段：Tauri bundle 版本改為 WiX 可接受的 26.8.7，MSI/NSIS 重新產出
+
+> 接續同日第七十七階段；本輪處理使用者要求重新產出 EXE 時發現的打包缺陷。版本號維持 `2026.8.7`（App 顯示版本不變），只調整 `src-tauri/tauri.conf.json` 的 bundle 版本。
+
+### 症狀與重現
+- 2026.10.28 稽核把 `src-tauri/tauri.conf.json` 的 `version` 由 `0.1.0` 對齊成 `package.json` 的 `2026.8.7`，當時未實際重跑 bundling。
+- 重新執行 `build.bat` 時，sidecar（pkg）與 Rust `app.exe` 皆成功，但 WiX 打包失敗並回 `failed to bundle project 'app version major number cannot be greater than 255'`。`bundle/msi/` 裡最後一份成功產物仍是 8/7 的 `Visual Agent_0.1.0_x64_en-US.msi`，等於 MSI 已中斷兩個多月而未被發現。
+
+### 修正
+- `src-tauri/tauri.conf.json` 的 `version` 由 `2026.8.7` 改為 `26.8.7`：曆法版本取後兩碼（2026→26、2027→27，皆 ≤255 且保持單調遞增），major/minor/patch 都在 WiX 允許範圍。
+- App 內顯示版本仍由 `package.json` 經 `/api/meta` 提供，`2026.8.7` 不受影響；`src-tauri/Cargo.toml` 的 `0.1.0` 未動。
+- 安裝檔名會隨 bundle 版本變為 `Visual Agent_26.8.7_x64_en-US.msi` 與 `Visual Agent_26.8.7_x64-setup.exe`。
+
+### 驗收
+- 因 sidecar 已在同輪重建完成，只重跑 `npm exec -- tauri build`：exit code 0。
+- 產物（皆為本輪新檔）：`binaries/server-x86_64-pc-windows-msvc.exe` 43,225,838 B（含 11 月全部修正與第七十七階段）、`target/release/app.exe` 10,996,736 B、`bundle/msi/Visual Agent_26.8.7_x64_en-US.msi` 23,678,976 B、`bundle/nsis/Visual Agent_26.8.7_x64-setup.exe` 18,829,951 B。
+- 8/7 的舊 `Visual Agent_0.1.0_x64_en-US.msi` 與 `Visual-Agent_20260807_x64-setup.exe` 仍留在 `bundle/`，未刪除。
+- 本輪未在乾淨 Windows 實機安裝新 MSI/NSIS 驗收，也未執行 UAC 提權、PowerShell 或任何安裝；產物可用性仍待實機確認。
+
+### 尚未完成
+- 未重新建置並在乾淨 Windows 驗收新產物；安裝、升級與解除安裝流程仍須實機測試。
+- `build.bat` 失敗時的通用排查訊息（BuildTools／WebView2／icons／sidecar rename）與實際錯誤（版本範圍）不符，未在本輪修改。
+- `task.logs` 保留政策未觸及，仍待使用者決定。
+
+---
+
 ## 2026.11.30 — 第七十七階段：單一壞經驗檔不再清空 /api/chat 的全部經驗建議
 
 > 接續同日第七十六階段；本輪以真實 `src/server.js`、真實 `loadExperienceContext` 與真實 Express HTTP harness（隔離記憶體檔案系統）修正另一個經驗庫消費端：注入 `/api/chat` 的經驗建議原本把最多 10 個檔案的 `readFileSync` 放在同一個 `try` 內，任一壞檔就讓整回合的所有經驗建議變成空字串（靜默降級）。版本維持 `2026.8.7`。
