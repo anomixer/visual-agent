@@ -5,6 +5,37 @@
 
 ---
 
+## 2026.11.30 — 第七十六階段：單一壞經驗檔不再讓 /api/exps 永久失敗
+
+> 接續同日第七十五階段；本輪以真實 `src/server.js`、真實 `loadExperienceEntries` 與真實 Express HTTP harness（隔離記憶體檔案系統）修正經驗庫載入未逐檔隔離，導致一個不可讀的 `exp-YYYYMMDD.md` 讓 `/api/exps` 之後每次輪詢都回 500，整個經驗庫面板永久停擺的缺陷。版本維持 `2026.8.7`。
+
+### 症狀與重現
+- `loadExperienceEntries()` 先用 `fs.readdirSync(EXPS_DIR)` 篩出 `exp-YYYYMMDD.md`，接著在 `statSync` 迴圈與 `readFileSync` 迴圈都沒有逐檔 `try/catch`。只要有一個 `exp-*.md` 實際上是「同名目錄」，`readFileSync` 會拋 `EISDIR`；檔案被鎖定或權限不足時拋 `EACCES`／`EPERM`。任一個例外都會從 `loadExperienceEntries()` 逸出。
+- `/api/exps` 路由本身有 try/catch，因此回應是 **JSON 500**（`{ success:false, error }`）而非 HTML；但因為每次呼叫都會在 `experienceEntriesCache` 更新前就拋錯，快取永遠不會被寫入健康的結果，於是**同一個壞檔會讓每一次輪詢都回 500**。前端 `api()` 的 `res.json()` 仍能解析 JSON，只是 `success:false`，經驗庫面板因此永久停在空白／過期狀態。
+- 以真實暫存目錄重現：目錄下有健康檔案時一切正常；把其中一個 `exp-*.md` 換成目錄後，修正前 `/api/exps` 回 `{"success":false,"error":"EISDIR: illegal operation on a directory, read '...\\appdata\\visual-agent\\exps\\exp-20260101.md'..."}`，健康的條目也一起拿不到，且下一次輪詢重現相同 500。
+
+### 修正：stat 與讀取兩階段都逐檔隔離
+- `src/server.js`：`loadExperienceEntries()` 的 `statSync` 迴圈逐檔包 `try/catch`；失敗時 `console.warn([Exps] Skipped unusable experience file: <path> (<reason>))` + `fileLog(...)` 並跳過該檔，不把它納入 `files`（因此也不會進入快取簽章）。
+- 讀取迴圈同樣逐檔 `try/catch`；`readFileSync` 失敗時警告 + `fileLog` 並 `return` 跳過該檔，健康檔案照常解析、排序與進快取。
+- 因為壞檔不會進入 `entries`，`experienceEntriesCache` 只保存健康的結果，後續輪詢用健康結果短路回傳，不再 500。
+- 全部檔案都不可讀時回空清單而非 500；缺少整個 `exps` 目錄仍沿用既有 `if (!fs.existsSync(EXPS_DIR)) return []`（前端輪詢時目錄可能尚未建立）。
+- 未變更兩階段以外的解析邏輯（分段、regex、`redactSensitiveText`、排序）或 `/api/exps` 的既有回應格式與 limit 切片。
+
+### 測試與驗收
+- 新增 `test/exps-resilience.test.js`（6 項，真實 `src/server.js` + 真實 `loadExperienceEntries` + `test/helpers/chat-harness.js` 的記憶體檔案系統與真實 HTTP harness）：健康檔正常載入、`exp-*.md` 換成目錄時跳過壞檔且健康檔保留、檔案讀取失敗（`failReads`）時跳過、`stat` 失敗（`failStats`）時跳過、壞檔出現後重複輪詢仍回健康條目而非失敗、全部不可讀時回空清單。
+- 加入回歸而尚未修正時聚焦為 **1 pass / 5 fail**，五項皆重現 JSON 500 與 `EISDIR`；修正後 **6／6** 全綠。
+- 3 個突變探針全數被攔下（皆在 `finally` 還原並以 SHA256 確認生產位元組復原）：把 stat 階段 `catch` 改成 rethrow（5 pass / 1 fail）、把讀取階段 `catch` 改成 rethrow（2 pass / 4 fail）、移除讀取階段 `catch` 內的 `return` 讓壞檔繼續解析（2 pass / 4 fail）。
+- `npm test`：28 個 JS 語法、**80 支測試檔**、合計 **490 項**與 server smoke（`meta/diagnostics`、local token 與跨來源拒絕）全綠。
+- `src/server.js` SHA256 `5e54d4cd105eb3c31c359d2a873625edac1f193be68f172884d0f0e357fa8462`；`test/exps-resilience.test.js` `dd74521f82abab46adf4c9c92fcbf9a283e3778d9760f4d28b611bfb8dd325de`。
+
+### 尚未完成
+- 本輪只隔離 `/api/exps` 的清單載入。`loadExperienceContext()`（注入 `/api/chat` 經驗建議）仍把最多 10 個檔案的 `readFileSync` 放在**同一個** `try` 內；一個壞檔仍會讓該回合所有經驗建議變成空字串（靜默降級），未在本輪修正。
+- 壞檔被跳過時只有 `console.warn` + best-effort `fileLog`，未在 `/api/diagnostics` 彙整「被跳過的經驗檔」清單；運維仍須看啟動／執行 log。
+- 只處理逐檔 `stat`／讀取失敗；整個 `exps` 目錄無法列舉（`readdirSync` 失敗）或頂層不可讀仍可能在更早階段失敗，未逐層包裹。
+- 本輪使用隔離記憶體檔案系統與真實 HTTP harness，未讀寫使用者真實 APPDATA；未執行 PowerShell、外掛、安裝或提權，也未做 UAC elevated process-tree、雙機 Chalkboard、Vision 或乾淨 Windows EXE 實機驗收。
+
+---
+
 ## 2026.11.30 — 第七十五階段：單一壞 SOP 檔不再讓整個 SOP 目錄載入失敗
 
 > 接續同日第七十四階段；本輪以真實 `src/sop-parser.js` 搭配真實暫存檔案系統，修正 `loadAllSOPs()` 逐檔 `map()` 解析時，一個不可讀的 `SOP.md` 拋錯就讓整個目錄載入失敗，連帶波及 `/api/sops`、`/api/recommend`、`POST /api/todo`、`/api/chat`、`/api/diagnostics` 與 CLI 的缺陷。版本維持 `2026.8.7`。

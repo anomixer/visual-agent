@@ -705,14 +705,20 @@ let experienceEntriesCache = { signature: '', entries: [] };
 
 function loadExperienceEntries(limit = 18) {
     if (!fs.existsSync(EXPS_DIR)) return [];
-    const files = fs.readdirSync(EXPS_DIR)
+    const files = [];
+    fs.readdirSync(EXPS_DIR)
         .filter(name => /^exp-\d{8}\.md$/i.test(name))
-        .map((fileName) => {
+        .forEach((fileName) => {
             const fullPath = path.join(EXPS_DIR, fileName);
-            const stats = fs.statSync(fullPath);
-            return { fileName, fullPath, size: stats.size, updatedAt: stats.mtime.toISOString() };
-        })
-        .sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
+            try {
+                const stats = fs.statSync(fullPath);
+                files.push({ fileName, fullPath, size: stats.size, updatedAt: stats.mtime.toISOString() });
+            } catch (err) {
+                console.warn(`[Exps] Skipped unusable experience file: ${fullPath} (${err.message})`);
+                fileLog(`[Exps] Skipped unusable experience file: ${fullPath} (${err.message})`);
+            }
+        });
+    files.sort((a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime());
     // 前端每 2 秒輪詢一次；檔案沒變就直接回快取，避免重複讀檔與遮罩處理。
     const signature = files.map((file) => `${file.fileName}:${file.updatedAt}:${file.size}`).join('|');
     if (signature === experienceEntriesCache.signature) {
@@ -720,7 +726,14 @@ function loadExperienceEntries(limit = 18) {
     }
     const entries = [];
     files.forEach((file) => {
-        const content = fs.readFileSync(file.fullPath, 'utf8');
+        let content;
+        try {
+            content = fs.readFileSync(file.fullPath, 'utf8');
+        } catch (err) {
+            console.warn(`[Exps] Skipped unreadable experience file: ${file.fullPath} (${err.message})`);
+            fileLog(`[Exps] Skipped unreadable experience file: ${file.fullPath} (${err.message})`);
+            return;
+        }
         const sections = content.split(/\n(?=## )/).map(section => section.trim()).filter(Boolean);
         sections.forEach((section) => {
             if (!section.startsWith('## ')) return;

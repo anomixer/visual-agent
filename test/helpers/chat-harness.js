@@ -17,12 +17,14 @@ const SOURCE_URL = 'https://example.com/consent-fixture/source';
 const SOURCE_TEXT = 'Synthetic source fact: the consent fixture contains exactly 17 samples.';
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
-function createMemoryFs(root, deny) {
+function createMemoryFs(root, deny, clock = () => Date.now()) {
     const files = new Map();
+    const mtimes = new Map();
     const dirs = new Set([root]);
     const key = (file) => path.resolve(String(file));
     let writeFailure = null;
     let readFailure = null;
+    let statFailure = null;
     const checkWrite = (file) => {
         const resolved = key(file);
         const relative = path.relative(root, resolved);
@@ -38,26 +40,40 @@ function createMemoryFs(root, deny) {
         return resolved;
     };
     const missing = (file) => Object.assign(new Error(`ENOENT: ${file}`), { code: 'ENOENT' });
+    const eisdir = (file) => Object.assign(
+        new Error(`EISDIR: illegal operation on a directory, read '${file}'`),
+        { code: 'EISDIR' },
+    );
+    const isDirectory = (resolved) => dirs.has(resolved) && !files.has(resolved);
     const api = {
         existsSync: (file) => files.has(key(file)) || dirs.has(key(file)),
-        mkdirSync(file) { dirs.add(checkWrite(file)); },
+        mkdirSync(file) {
+            const resolved = checkWrite(file);
+            dirs.add(resolved);
+            if (!mtimes.has(resolved)) mtimes.set(resolved, clock());
+        },
         readFileSync(file, options) {
             const failed = typeof readFailure === 'function' ? readFailure(file) : null;
             if (failed) throw failed;
-            const data = files.get(key(file));
+            const resolved = key(file);
+            if (isDirectory(resolved)) throw eisdir(file);
+            const data = files.get(resolved);
             if (!data) throw missing(file);
             const encoding = typeof options === 'string' ? options : options?.encoding;
             return encoding ? data.toString(encoding) : Buffer.from(data);
         },
         writeFileSync(file, data, options) {
             const encoding = typeof options === 'string' ? options : options?.encoding;
-            files.set(guardWrite(file), Buffer.from(data, encoding || 'utf8'));
+            const resolved = guardWrite(file);
+            files.set(resolved, Buffer.from(data, encoding || 'utf8'));
+            mtimes.set(resolved, clock());
         },
         appendFileSync(file, data, options) {
             const resolved = guardWrite(file);
             const previous = files.get(resolved) || Buffer.alloc(0);
             const encoding = typeof options === 'string' ? options : options?.encoding;
             files.set(resolved, Buffer.concat([previous, Buffer.from(data, encoding || 'utf8')]));
+            mtimes.set(resolved, clock());
         },
         renameSync(from, to) {
             const source = checkWrite(from);
@@ -65,11 +81,33 @@ function createMemoryFs(root, deny) {
             if (!files.has(source)) throw missing(from);
             files.set(destination, files.get(source));
             files.delete(source);
+            if (mtimes.has(source)) {
+                mtimes.set(destination, mtimes.get(source));
+                mtimes.delete(source);
+            }
         },
         unlinkSync(file) {
             const resolved = checkWrite(file);
             if (!files.has(resolved)) throw missing(file);
             files.delete(resolved);
+            mtimes.delete(resolved);
+        },
+        statSync(file) {
+            const failed = typeof statFailure === 'function' ? statFailure(file) : null;
+            if (failed) throw failed;
+            const resolved = key(file);
+            const hasFile = files.has(resolved);
+            const hasDir = dirs.has(resolved);
+            if (!hasFile && !hasDir) throw missing(file);
+            const size = hasFile ? files.get(resolved).length : 0;
+            const mtime = new Date(mtimes.get(resolved) ?? clock());
+            return {
+                size,
+                mtime,
+                mtimeMs: mtime.getTime(),
+                isDirectory: () => hasDir && !hasFile,
+                isFile: () => hasFile,
+            };
         },
         readdirSync(dir, options) {
             const resolved = key(dir);
@@ -93,6 +131,7 @@ function createMemoryFs(root, deny) {
         snapshot: () => Object.fromEntries([...files].map(([file, data]) => [file, data.toString('utf8')])),
         setWriteFailure(predicate) { writeFailure = predicate; },
         setReadFailure(predicate) { readFailure = predicate; },
+        setStatFailure(predicate) { statFailure = predicate; },
         throwIfWriteFails(file) {
             const failure = writeFailure && writeFailure(key(file));
             if (failure) throw failure;
@@ -100,9 +139,10 @@ function createMemoryFs(root, deny) {
     };
 }
 
-function createChatHarness({ seedFiles = {}, playwright, executor, sops, initialWriteFailure = null, initialReadFailure = null } = {}) {
+function createChatHarness({ seedFiles = {}, seedDirs = [], playwright, executor, sops, initialWriteFailure = null, initialReadFailure = null } = {}) {
     assert.ok(initialWriteFailure === null || typeof initialWriteFailure === 'function');
     assert.ok(initialReadFailure === null || typeof initialReadFailure === 'function');
+    assert.ok(Array.isArray(seedDirs));
     const sandboxRoot = path.join(ROOT, 'test', `.chat-harness-${crypto.randomUUID()}`);
     const violations = [];
     const consoleEntries = [];
@@ -124,7 +164,7 @@ function createChatHarness({ seedFiles = {}, playwright, executor, sops, initial
     const blocked = (label) => new Proxy(Object.create(null), {
         get: (_target, property) => deny(`${label}.${String(property)}`),
     });
-    const memory = createMemoryFs(sandboxRoot, deny);
+    const memory = createMemoryFs(sandboxRoot, deny, () => now);
     // 相對於 sandboxRoot 的路徑；在 server 模組載入前寫入，才能測到 loadTasks() 這類啟動行為。
     for (const [relative, content] of Object.entries(seedFiles)) {
         const target = path.join(sandboxRoot, relative);
@@ -133,6 +173,10 @@ function createChatHarness({ seedFiles = {}, playwright, executor, sops, initial
             memory.api.mkdirSync(dir);
         }
         memory.api.writeFileSync(target, content, 'utf8');
+    }
+    // 種入空目錄（例如以目錄冒充 exp-YYYYMMDD.md，讓 readFileSync 拋 EISDIR）。
+    for (const relative of seedDirs) {
+        memory.api.mkdirSync(path.join(sandboxRoot, relative));
     }
     memory.setWriteFailure(initialWriteFailure);
     memory.setReadFailure(initialReadFailure);
@@ -441,6 +485,10 @@ module.exports = {
         failReads(predicate) {
             assert.ok(predicate === null || typeof predicate === 'function');
             memory.setReadFailure(predicate);
+        },
+        failStats(predicate) {
+            assert.ok(predicate === null || typeof predicate === 'function');
+            memory.setStatFailure(predicate);
         },
         failSettings(error) {
             assert.ok(error === null || error instanceof Error);

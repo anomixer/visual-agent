@@ -49,7 +49,7 @@ English: [README-en.md](./README-en.md)
 | Provider 設定 | 可設定 Provider、Base URL、API Key、OAuth 2.0 與模型名稱 |
 | 安全互動 | 採用 consent-before-action，先建議再由使用者確認執行 |
 | 工作日誌 | 即時顯示 SOP 執行輸出，進度類訊息會原地更新 |
-| 經驗庫 | 自動累積任務經驗摘要，支援搜尋、SOP 篩選與老司機備忘錄；已開啟的經驗詳情會隨語系切換立即更新 |
+| 經驗庫 | 自動累積任務經驗摘要，支援搜尋、SOP 篩選與老司機備忘錄；已開啟的經驗詳情會隨語系切換立即更新。載入時逐檔隔離：某個 `exp-YYYYMMDD.md` 實際是目錄、被鎖定或權限不足時，只跳過該檔並留下警告，其餘經驗仍正常顯示，重複輪詢不會整份失敗；全部檔都壞掉時顯示空清單而非錯誤 |
 | Chalkboard | 中央 Chalkboard支援粉筆塗寫、局部板擦、圖形、圖片放置、文字框與 PNG 匯出；AI draft 會拒絕晚回，Stop、Clear、換頁或直接編輯後不再覆蓋較新畫布，舊 draft 也不會再套到已切換或斷線的 remote session 畫布。遠端圖片的 revision、載入與去重狀態依 session 隔離；刪除 session 時會釋放追蹤資料、尚未套用的完整圖片與重試計時器，斷線但保留的 session 仍可阻擋重放 |
 | 硬體監控 | 顯示 CPU、GPU、RAM、Disk 與 NVIDIA GPU 溫度；重疊探測共用，內建探測可隨聊天停止或遠端斷線取消 |
 | 插件系統 | 可用 `.js` 擴充系統監控能力；外掛可接收選用的 `{ signal }` 並自行中止內部工作 |
