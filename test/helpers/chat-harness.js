@@ -397,6 +397,7 @@ module.exports = {
     buildLatestChalkboardContext,
     buildPeerAiContinuationText,
     getRemoteProfile,
+    loadExperienceContext,
     setBrowserOperation(operation) { runBrowserUseOperation = operation; },
     setSopAction(id, action) {
         sopStateCache.set(id, { state: { installed: action === 'uninstall', supportsUninstall: true, recommendedAction: action } });
@@ -447,6 +448,7 @@ module.exports = {
         buildLatestChalkboardContext: captured.buildLatestChalkboardContext,
         buildPeerAiContinuationText: captured.buildPeerAiContinuationText,
         getRemoteProfile: captured.getRemoteProfile,
+        loadExperienceContext: captured.loadExperienceContext,
         sandboxRoot, sourceHashes,
         fixtures: clone(fixtures), llmCalls, healthCalls, browserCalls, executorCalls, consoleEntries, modelSwitches,
         setReplies(next) {

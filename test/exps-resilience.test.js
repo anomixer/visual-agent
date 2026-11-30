@@ -154,3 +154,46 @@ test('a directory with no readable experience files returns an empty list instea
     const res = await request(port, 'GET', '/api/exps', { token });
     assert.deepEqual(sopIds(res), [], 'no readable entries means an empty list, not a 500');
 });
+
+// loadExperienceContext() 注入 /api/chat 的經驗建議；同樣的逐檔容錯缺口不得讓單一壞檔清空所有建議。
+test('loadExperienceContext returns matching sections from healthy files', async (t) => {
+    const { harness } = await startHarness(t, {
+        seedFiles: { [`${EXPS_DIR}/exp-20261028.md`]: CHROME_DOC() },
+    });
+
+    const context = harness.loadExperienceContext('chrome', 3);
+    assert.match(context, /Installed Google Chrome/, 'healthy file sections should feed the chat context');
+});
+
+test('loadExperienceContext skips a directory masquerading as an experience file without dropping healthy advice', async (t) => {
+    const { harness } = await startHarness(t, {
+        seedFiles: { [`${EXPS_DIR}/exp-20261028.md`]: CHROME_DOC() },
+        seedDirs: [`${EXPS_DIR}/exp-20260101.md`],
+    });
+
+    const context = harness.loadExperienceContext('chrome', 3);
+    assert.match(context, /Installed Google Chrome/, 'a bad file must not blank out the readable file advice');
+});
+
+test('loadExperienceContext skips an unreadable experience file and keeps healthy advice', async (t) => {
+    const { harness } = await startHarness(t, {
+        seedFiles: {
+            [`${EXPS_DIR}/exp-20261028.md`]: CHROME_DOC(),
+            [`${EXPS_DIR}/exp-20261027.md`]: STEAM_DOC(),
+        },
+    });
+    harness.failReads((file) => (path.basename(file) === 'exp-20261027.md'
+        ? Object.assign(new Error('EACCES: permission denied, open'), { code: 'EACCES' })
+        : null));
+
+    const context = harness.loadExperienceContext('chrome', 3);
+    assert.match(context, /Installed Google Chrome/, 'the unreadable file must not drop the readable file advice');
+});
+
+test('loadExperienceContext returns an empty string when no experience file is readable', async (t) => {
+    const { harness } = await startHarness(t, {
+        seedDirs: [`${EXPS_DIR}/exp-20260101.md`, `${EXPS_DIR}/exp-20260102.md`],
+    });
+
+    assert.equal(harness.loadExperienceContext('chrome', 3), '', 'no readable files means empty advice, not a throw');
+});

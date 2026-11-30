@@ -5,6 +5,35 @@
 
 ---
 
+## 2026.11.30 — 第七十七階段：單一壞經驗檔不再清空 /api/chat 的全部經驗建議
+
+> 接續同日第七十六階段；本輪以真實 `src/server.js`、真實 `loadExperienceContext` 與真實 Express HTTP harness（隔離記憶體檔案系統）修正另一個經驗庫消費端：注入 `/api/chat` 的經驗建議原本把最多 10 個檔案的 `readFileSync` 放在同一個 `try` 內，任一壞檔就讓整回合的所有經驗建議變成空字串（靜默降級）。版本維持 `2026.8.7`。
+
+### 症狀與重現
+- 第七十六階段只修了 `loadExperienceEntries()`（`/api/exps` 清單）。`loadExperienceContext(queryText, limit)`（`src/server.js:659`，於 `/api/chat` 以 `loadExperienceContext(message, 3)` 呼叫）在 `files.forEach` 迴圈內直接 `fs.readFileSync(path.join(file.dir, file.name), 'utf8')`，整段讀取沒有任何逐檔 `try/catch`，只靠最外層的 `try { ... } catch (err) { console.error('[EXP] ...'); return ''; }`。
+- 只要其中一個 `exp-*.md` 實際上是「同名目錄」（`EISDIR`），或檔案被鎖定／權限不足（`EACCES`／`EPERM`），迴圈一拋錯就跳到外層 catch 並 `return ''`。此時即使其他健康檔案已被讀取、sections 已蒐集，也全部作廢——該回合 `/api/chat` 注入的經驗建議從有內容靜默變成空字串。與 `/api/exps` 的差別在於：`/api/exps` 有自己的 try/catch 而回 JSON 500（可見）；`loadExperienceContext` 直接回 `''`，屬**靜默降級**，使用者與 LLM 都只會覺得「這次沒有經驗建議」。
+- 目錄排序為 `.sort().reverse()`，健康的 `exp-20261028.md` 會先於壞檔 `exp-20260101.md` 被讀取；因此壞檔在後、已蒐集內容在前，最能凸顯「一個壞檔清空全部建議」的症狀。
+
+### 修正：逐檔讀取隔離
+- `loadExperienceContext()` 的 `forEach` 內把讀取包進 `try/catch`：`fs.readFileSync(fullPath, 'utf8')` 失敗時 `console.warn('[Exps] Skipped unreadable experience file: <path> (<reason>)')` + `fileLog(...)` 並 `return` 略過該檔，健康的檔案照常分段、評分、排序與截斷。
+- 沿用第七十六階段相同的記錄字樣與策略；外層 `try/catch` 完全不動，仍負責整個 `exps` 目錄層級（`existsSync`／`readdirSync`）的失敗，避免把「整個目錄不可用」誤判成可跳過的單檔問題。
+- 未變更 token 正規化、`## ` 分段、評分、`filter((item, index) => item.score > 0 || index < limit)`、`slice(0, limit)`、900 字截斷與 `redactSensitiveText`。
+
+### 測試與驗收
+- `test/exps-resilience.test.js` 由 6 項增為 10 項，新增 4 項直接呼叫 `harness.loadExperienceContext('chrome', 3)`：健康檔命中回傳含 `Installed Google Chrome` 的段落、`exp-*.md` 換成目錄時跳過壞檔且健康建議仍在、`failReads` 使其中一檔讀取失敗時仍保留健康建議、全部不可讀時回 `''` 而不拋錯。
+- 為讓測試能直接驅動此函式，`test/helpers/chat-harness.js` 的 VM 內層 `module.exports` 與外層回傳物件都補上 `loadExperienceContext`。
+- 加入回歸而尚未修正時聚焦為 **8 pass / 2 fail**：目錄壞檔與 `failReads` 兩項都重現回傳 `''`（被清空）；修正後 **10／10** 全綠。
+- 3 個突變探針全數被攔下（皆在 `finally` 還原並以 SHA256 確認生產位元組復原）：把逐檔 try/catch 還原為裸 `readFileSync`（8／2）、把 `catch` 改成 `throw` 讓例外往上拋（8／2）、移除 `catch` 內的 `return` 使壞檔繼續解析（8／2）。
+- `npm test`：28 個 JS 語法、**80 支測試檔**與 server smoke（`meta/diagnostics`、local token 與跨來源拒絕）全綠。
+- `src/server.js` SHA256 `596b60c221438a924028f77ce9175616ce37cfa20182b39a223c03ea2789c1e3`；`test/exps-resilience.test.js` `e2b3848f70b30a80aedc2d187da20789c4e0c3fab193951661cb9f92014ffa90`；`test/helpers/chat-harness.js` `d1e116b77149032d2de74b1ba4b342d0130a5ee536e4dac28b678f6ed2a51a35`。
+
+### 尚未完成
+- 本輪只隔離「單一經驗檔不可讀」。整個 `exps` 目錄無法列舉（`readdirSync` 失敗）或頂層不可讀仍由外層 catch 回 `''`，屬刻意的目錄層級失敗，未逐層包裹。
+- 壞檔被跳過時只有 `console.warn` + best-effort `fileLog`，未在 `/api/diagnostics` 彙整「被跳過的經驗檔」清單；運維仍須看執行 log。
+- 本輪使用隔離記憶體檔案系統與真實 HTTP harness，未讀寫使用者真實 APPDATA；未執行 PowerShell、外掛、安裝或提權，也未做 UAC elevated process-tree、雙機 Chalkboard、Vision 或乾淨 Windows EXE 實機驗收。
+
+---
+
 ## 2026.11.30 — 第七十六階段：單一壞經驗檔不再讓 /api/exps 永久失敗
 
 > 接續同日第七十五階段；本輪以真實 `src/server.js`、真實 `loadExperienceEntries` 與真實 Express HTTP harness（隔離記憶體檔案系統）修正經驗庫載入未逐檔隔離，導致一個不可讀的 `exp-YYYYMMDD.md` 讓 `/api/exps` 之後每次輪詢都回 500，整個經驗庫面板永久停擺的缺陷。版本維持 `2026.8.7`。

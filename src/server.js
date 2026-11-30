@@ -672,7 +672,15 @@ function loadExperienceContext(queryText = '', limit = 3) {
             .filter(token => token.length >= 2);
         const sections = [];
         files.forEach(file => {
-            const fullText = fs.readFileSync(path.join(file.dir, file.name), 'utf8');
+            const fullPath = path.join(file.dir, file.name);
+            let fullText;
+            try {
+                fullText = fs.readFileSync(fullPath, 'utf8');
+            } catch (err) {
+                console.warn(`[Exps] Skipped unreadable experience file: ${fullPath} (${err.message})`);
+                fileLog(`[Exps] Skipped unreadable experience file: ${fullPath} (${err.message})`);
+                return;
+            }
             fullText.split(/\n(?=## )/).forEach(section => {
                 const trimmed = section.trim();
                 if (trimmed.startsWith('## ')) sections.push(trimmed);
