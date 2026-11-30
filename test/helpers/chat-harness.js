@@ -299,7 +299,7 @@ function createChatHarness({ seedFiles = {}, playwright, executor, sops, initial
     const realFiles = new Set([
         SERVER,
         ...['pure.js', 'local-api-security.js', 'native-dialogs.js', 'task-run-log.js', 'remote-ai-queue.js', 'remote-profile.js', 'atomic-temp.js', 'agent/actions.js', 'agent/consent.js',
-            'agent/loop-budget.js', 'agent/prompts.js', 'agent/sop-templates.js'].map((file) => path.join(ROOT, 'src', file)),
+            'agent/loop-budget.js', 'agent/prompts.js', 'agent/sop-templates.js', 'llm/protocol.js'].map((file) => path.join(ROOT, 'src', file)),
     ]);
     const injected = new Map([
         ['express', express], ['path', path], ['fs', memory.api], ['crypto', crypto],

@@ -29,7 +29,8 @@ function normalizeMessageContent(value) {
 function normalizeHistoryMessages(history = []) {
     return (Array.isArray(history) ? history : [])
         .map((message) => {
-            const rawRole = String(message?.role || 'user');
+            // 只信任字串 role；物件會讓 String() 依 toString/valueOf 拋錯。
+            const rawRole = typeof message?.role === 'string' ? message.role : 'user';
             const role = rawRole === 'assistant'
                 ? 'assistant'
                 : (rawRole === 'system' ? 'system' : 'user');

@@ -5,6 +5,41 @@
 
 ---
 
+## 2026.11.30 — 第七十三階段：聊天請求 metadata 與歷史先正規化並有界，Anthropic 不再繞過正規化
+
+> 接續同日第七十二階段；本輪以真實 `src/server.js`、真實 `src/llm.js`、真實 `src/llm/protocol.js` 與真實 HTTP harness，修正 `/api/chat` 在主 try 之外對請求 metadata 做 `String()` coercion、客戶端歷史未經驗證就進入意圖推論與儲存、per-session 歷史與 Map 無上限，以及 Anthropic 傳輸層未走 `normalizeHistoryMessages()` 的缺口。版本維持 `2026.8.7`。
+
+### 症狀與重現
+- `/api/chat` 在主要 `try { ... }` 之前就使用 `localChatSessionId`、`agentRunId` 與 `approvedActionId`。舊版對前兩者直接 `String(...)`；送 `{ toString: 1, valueOf: 2 }` 會拋 `TypeError: Cannot convert object to primitive value`，例外落在 try 之外，只能由全域 JSON 出口變成 500。
+- coerced 後的 `localChatSessionId` 也可能是任何字串：物件值會變成 `'[object Object]'` 存進 `localChatHistoryBySession`，成為不同請求共用的歷史 key；字串本身沒有長度上限，任意 key 都能長期留在 Map。
+- 客戶端送來的 `history` 未經正規化就交給 `inferFollowUpResearchQuery()` 與存入 session。history 內的物件 `content` 會在字串內插時拋錯；壞 `role` 也會在 `normalizeHistoryMessages()` 的 `String()` 拋錯，讓本應只是清理歷史的步驟變成 500。
+- 每份歷史沒有輪數上限：一般請求只在最後才 trim，提前 return 的分支（LLM 失敗 fallback 等）會把客戶端送來的整份長歷史保存下來；本輪以 20 輪歷史重現保存 20 輪。
+- `src/llm.js` 的 Anthropic 分支自行 `history.map(m => ({ role: …, content: String(m.content || '') }))`，沒有走 OpenAI 路徑使用的 `normalizeHistoryMessages()`；壞 `content` 會拋錯，物件 `content` 會變成 `'[object Object]'` 後才送出。
+
+### 修正
+- `src/server.js`：新增 `normalizeAgentRunId()`（只接受字串或有限數值，過濾非法字元、上限 80）、`normalizeChatSessionId()`（只接受字串，trim、上限 128）與型別守門；非字串 `approvedActionId` 直接回 403，不再進入 approval 查詢。這三個入口都不再對任意值呼叫 `String()`。
+- 新增 `sanitizeStoredChatHistory()`（`normalizeHistoryMessages()` 後只留最近 6 輪）、`storeLocalChatHistory()`（更新插入順序並在超過 64 個 session 時淘汰最久未使用者）與 `storeGlobalChatHistory()`。baseHistory、成功後 trim 與 clear 分支全部改走這三個出口。
+- 客戶端 `history` 改為入口即以 `normalizeHistoryMessages()` 正規化，意圖推論與 LLM 請求都只看到字串 role／content；儲存時再經 `sanitizeStoredChatHistory()`，提前 return 也不會保留超額歷史。
+- `src/llm/protocol.js`：`normalizeHistoryMessages()` 的 role 改為只信任字串，其餘退回 `'user'`，避免清理步驟本身因 coercion trap 拋錯。
+- `src/llm.js`：Anthropic 分支改用 `normalizeHistoryMessages(history)`，與其他 provider 共用同一套正規化。
+- 未變更 `/api/chat` 的 consent、預算、SOP 或回覆格式；`src/server.js:3254` 遠端訊息路由內的 `String(req.body.locale)` 位於該路由 try 內，超出本輪範圍，未改動。
+
+### 測試與驗收
+- 新增 `test/chat-history-sessions.test.js`（4 項，真實 HTTP + 真實 server harness）：受困的 session id 與 run id 成功且不產生 `'[object Object]'` key、受困或物件 approval 回 403、空白 approval 仍可送出；客戶端歷史正規化後角色與內容皆為字串（含 coercion trap 的 JSON 化與數字轉字串）；LLM 失敗提前退出仍只保留 6 輪；70 個 session 只保留 64 個並淘汰最久未使用、touch 後不被淘汰。
+- 新增 `test/llm-anthropic-history.test.js`（1 項，真實 `src/llm.js` + 假 `fetch`）：受困 `content` 下 Anthropic 回覆正常，`/messages` 只發一次且送出 `{ role: 'user', content: '{"toString":1,"valueOf":2}' }`。
+- 加入回歸而尚未修正時聚焦 5 項中重現 pre-try 500、`'[object Object]'` key、20 輪歷史與 Anthropic coercion；修正後 **5／5** 全綠。
+- 8 個突變探針全數被攔下（皆為 `pass 4 / fail 1`）：還原 `localChatSessionId` 字串化、移除 `approvedActionId` 型別守門、還原 `normalizeAgentRunId`、儲存未清理歷史、移除 64 session 上限、`requestedHistory` 不清理、Anthropic 改回原始 `history.map`、移除 protocol role 守門。每個探針後三個 production 檔案皆以 SHA256 確認還原。
+- `npm test`：28 個 JS 語法、**77 支測試檔**與 server smoke（`meta/diagnostics`、local token 與跨來源拒絕）全綠。
+- `src/server.js` SHA256 `9f4576f963d0e10d909189b2452454d28278c14eb95d178b913d3d01a34dc498`；`src/llm.js` `a520cc614436094449451c683c81f7a19dd9c1c6e9898606285b29112262014a`；`src/llm/protocol.js` `2f4906b620bcac955a204ac4a912e8c32c683998c89539f07de925fad16da00e`；`test/helpers/chat-harness.js` `2850b08575fec29b79b9ed1738d777f2871f4ae8998e4c4f4e18734412b48970`；`test/chat-history-sessions.test.js` `6f8505000824f0f620c114c757ddf36bb337fe8b08e55c2a236a462f05975622`；`test/llm-anthropic-history.test.js` `78e5ac45acc4046a2cc7e105a53b147e4b186d36cfff6fb6b6b46780ebe18605`。
+
+### 尚未完成
+- 本輪以真實 HTTP harness、真實 server／llm 模組與假 `fetch` 驗證，未對真實 Anthropic 端點或其他雲端 provider 做端到端請求。
+- 前端的 local chat 歷史仍由瀏覽器自行保存完整內容；本輪只限制進入伺服器的歷史與伺服器端保存量，未改動前端 localStorage 策略。
+- 遠端訊息路由的 `String(req.body.locale)` 仍只在該路由 try 內受全域 JSON 出口保護，未比照 `/api/chat` 做型別守門。
+- 未執行 PowerShell、外掛、安裝或提權，也未讀寫使用者真實 APPDATA；UAC elevated process-tree、雙機 Chalkboard、Vision 與乾淨 Windows EXE 仍須實機驗收。
+
+---
+
 ## 2026.11.30 — 第七十二階段：遠端 metadata 與本機 profile 一律先正規化再進入狀態
 
 > 接續 2026.11.29 第七十一階段；本輪以真實 `RemoteAgentService`、真實 server harness 與真實前端函式，修正遠端 peer 只要送出非字串欄位，就能讓 session 以外的消費者（prompt 組字、硬體回覆、磁碟摘要、Chalkboard context、前端彈窗）拋 `TypeError`，以及 `pendingApprovals` 把整個 session（含歷史）外送、`remote-profile.json` 可被寫入壞型別的問題。版本維持 `2026.8.7`。

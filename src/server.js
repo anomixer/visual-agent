@@ -76,6 +76,8 @@ const {
     buildWingetSopMarkdown, buildMicrosoftStoreSopMarkdown,
     buildGitHubReleaseSopMarkdown, pickBestGitHubAsset,
 } = require('./agent/sop-templates');
+// 對話歷史的正規化（與 LLM 傳輸層共用同一套字串化規則）。
+const { normalizeHistoryMessages } = require('./llm/protocol');
 const app = express();
 const PORT = 3210;
 const APP_VERSION = pkg.version || 'dev';
@@ -414,6 +416,30 @@ const browserSession = {
 };
 let chatHistory = []; // 儲存最近 6 則對話：[{role: 'user', content: '...'}, {role: 'assistant', content: '...'}]
 const localChatHistoryBySession = new Map();
+// session id 由前端決定，因此 Map 與每份歷史都必須有上限，避免任意 key 與長歷史無限制累積。
+const MAX_LOCAL_CHAT_HISTORY_SESSIONS = 64;
+const MAX_STORED_CHAT_HISTORY_TURNS = 6;
+
+function sanitizeStoredChatHistory(history) {
+    return normalizeHistoryMessages(history).slice(-MAX_STORED_CHAT_HISTORY_TURNS);
+}
+
+function storeLocalChatHistory(sessionId, history) {
+    const entries = sanitizeStoredChatHistory(history);
+    localChatHistoryBySession.delete(sessionId);
+    localChatHistoryBySession.set(sessionId, entries);
+    while (localChatHistoryBySession.size > MAX_LOCAL_CHAT_HISTORY_SESSIONS) {
+        localChatHistoryBySession.delete(localChatHistoryBySession.keys().next().value);
+    }
+}
+
+function storeGlobalChatHistory(history) {
+    chatHistory = sanitizeStoredChatHistory(history);
+}
+
+function normalizeChatSessionId(value) {
+    return typeof value === 'string' ? value.trim().slice(0, 128) : '';
+}
 const sopStateCache = new Map();
 const SOP_STATE_TTL_MS = 30000;
 let skillDocsCache = [];
@@ -1466,7 +1492,9 @@ const AGENT_STATUS_TTL_MS = 10 * 60 * 1000;
 const agentRunStatuses = new Map();
 
 function normalizeAgentRunId(value = '') {
-    return String(value || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
+    // 只接受字串或有限數值；物件會讓 String() 依 toString/valueOf 拋錯。
+    if (typeof value !== 'string' && !(typeof value === 'number' && Number.isFinite(value))) return '';
+    return String(value).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 80);
 }
 
 function setAgentRunStatus(runId = '', phase = 'planning', locale = 'zh-TW', detail = '') {
@@ -4109,8 +4137,12 @@ app.post('/api/chat', async (req, res) => {
     const { locale } = req.body || {};
     const agentRunId = normalizeAgentRunId(req.body?.agentRunId || '');
     setAgentRunStatus(agentRunId, 'planning', locale || 'zh-TW');
-    const localChatSessionId = String(req.body?.localChatSessionId || '').trim();
-    const approvedActionId = String(req.body?.approvedActionId || '').trim();
+    const localChatSessionId = normalizeChatSessionId(req.body?.localChatSessionId);
+    const rawApprovedActionId = req.body?.approvedActionId;
+    if (rawApprovedActionId != null && typeof rawApprovedActionId !== 'string') {
+        return res.status(403).json({ success: false, error: 'Action approval is invalid, expired, or already used.' });
+    }
+    const approvedActionId = typeof rawApprovedActionId === 'string' ? rawApprovedActionId.trim().slice(0, 128) : '';
     const requestedMessage = typeof req.body?.message === 'string' ? req.body.message.trim() : '';
     if (!approvedActionId && !requestedMessage) return res.status(400).json({ success: false, error: 'Please enter a message' });
     const approvedAction = approvedActionId ? agentConsentStore.consume(approvedActionId, localChatSessionId) : null;
@@ -4119,7 +4151,7 @@ app.post('/api/chat', async (req, res) => {
     }
     const approvedActionString = approvedAction?.actionString || '';
     const message = approvedActionString ? `Confirm ${approvedActionString}` : requestedMessage;
-    const requestedHistory = Array.isArray(req.body?.history) ? req.body.history : null;
+    const requestedHistory = Array.isArray(req.body?.history) ? normalizeHistoryMessages(req.body.history) : null;
     const chalkboardAttachment = approvedActionString ? null : normalizeChalkboardAttachment(req.body?.chalkboard);
     const historyForIntent = requestedHistory
         || (localChatSessionId ? (localChatHistoryBySession.get(localChatSessionId) || []) : chatHistory);
@@ -4413,9 +4445,9 @@ app.post('/api/chat', async (req, res) => {
             const baseHistory = requestedHistory
                 || (localChatSessionId ? (localChatHistoryBySession.get(localChatSessionId) || []) : chatHistory);
             if (localChatSessionId) {
-                localChatHistoryBySession.set(localChatSessionId, baseHistory);
+                storeLocalChatHistory(localChatSessionId, baseHistory);
             } else {
-                chatHistory = baseHistory;
+                storeGlobalChatHistory(baseHistory);
             }
             const requestHistory = buildChatHistoryForRequest(baseHistory, Boolean(chalkboardAttachment));
             const onDemandGuidance = buildOnDemandSkillAndSopContext(message, sopsWithState, locale || 'zh-TW');
@@ -5247,11 +5279,11 @@ ${onDemandGuidance || '(no direct skill/sop match)'}
                 ...latestHistory,
                 { role: 'user', content: chalkboardAttachment ? `${message}\n\n[User attached a Chalkboard sketch]` : message },
                 { role: 'assistant', content: chalkboardAttachment ? `${finalReply}\n\n[This reply referenced the Chalkboard sketch]` : finalReply },
-            ].slice(-6);
+            ];
             if (localChatSessionId) {
-                localChatHistoryBySession.set(localChatSessionId, trimmedHistory);
+                storeLocalChatHistory(localChatSessionId, trimmedHistory);
             } else {
-                chatHistory = trimmedHistory;
+                storeGlobalChatHistory(trimmedHistory);
             }
             const finalSuggestions = parseStructuredSuggestions(llmReply, locale, suggestions);
             setAgentRunStatus(agentRunId, 'done', locale || 'zh-TW');
@@ -5335,9 +5367,9 @@ ${onDemandGuidance || '(no direct skill/sop match)'}
             todoList = [];
             saveTasks();
             if (localChatSessionId) {
-                localChatHistoryBySession.set(localChatSessionId, []);
+                storeLocalChatHistory(localChatSessionId, []);
             } else {
-                chatHistory = []; // 清空也順便清空歷史
+                storeGlobalChatHistory([]); // 清空也順便清空歷史
             }
             return res.json({ success: true, reply: "All tasks cleared. 🧹", suggestions, task: true, llmUsed: false });
         }

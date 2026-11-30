@@ -866,9 +866,9 @@ async function chatWithLLM(userMessage, history = [], options = {}, locale = 'zh
             max_tokens: 1024,
             system: buildFullSystemPrompt(locale, systemContext),
             messages: [
-                ...history.map(m => ({
+                ...normalizeHistoryMessages(history).map(m => ({
                     role: m.role === 'assistant' ? 'assistant' : 'user',
-                    content: typeof m.content === 'string' ? m.content : String(m.content || '')
+                    content: m.content
                 })),
                 {
                     role: 'user',
