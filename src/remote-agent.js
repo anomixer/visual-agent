@@ -1,6 +1,12 @@
 const net = require('net');
 const os = require('os');
 const crypto = require('crypto');
+const {
+    normalizeBoundedRemoteString,
+    normalizeRemoteProfile,
+    normalizeRemoteTimestamp,
+    normalizeRemoteNumber,
+} = require('./remote-profile');
 
 const DEFAULT_PORT = 19168;
 const PENDING_SESSION_TIMEOUT_MS = 60 * 1000;
@@ -14,6 +20,7 @@ const MAX_SESSIONS = 32;
 const MAX_TERMINAL_SESSIONS = 32;
 const MAX_SESSION_ID_LENGTH = 128;
 const CONNECT_TIMEOUT_MS = 10 * 1000;
+const SYSTEM_TEXT_LIMIT = 512;
 
 function createId(prefix = 'id') {
     return `${prefix}_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
@@ -24,7 +31,7 @@ function isTerminalSessionStatus(status) {
 }
 
 function normalizeIp(value = '') {
-    const text = String(value || '').trim();
+    const text = typeof value === 'string' ? value.trim() : '';
     if (!text) return '';
     if (text.startsWith('::ffff:')) return text.slice(7);
     return text === '::1' ? '127.0.0.1' : text;
@@ -32,6 +39,16 @@ function normalizeIp(value = '') {
 
 function normalizeRemoteString(value) {
     return typeof value === 'string' ? value : '';
+}
+
+function normalizeSystemText(value, fallback = '') {
+    return normalizeBoundedRemoteString(value, SYSTEM_TEXT_LIMIT) || fallback;
+}
+
+function sessionSortTimestamp(session) {
+    const lastEventAt = normalizeRemoteTimestamp(session?.lastEventAt, '');
+    if (lastEventAt) return lastEventAt;
+    return normalizeRemoteTimestamp(session?.createdAt, '');
 }
 
 function remoteMessageStringBytes(message) {
@@ -86,7 +103,9 @@ function buildIdleAiStatus() {
 }
 
 function peerLabel(session, fallback = 'Remote peer') {
-    return session?.peer?.agentName || session?.peer?.machineName || fallback;
+    return normalizeBoundedRemoteString(session?.peer?.agentName)
+        || normalizeBoundedRemoteString(session?.peer?.machineName)
+        || fallback;
 }
 
 class RemoteAgentService {
@@ -177,11 +196,17 @@ class RemoteAgentService {
         socket._remoteAgentBufferLength = 0;
         const trimmed = frame.toString('utf8').trim();
         if (!trimmed) return;
+        let payload;
         try {
-            const payload = JSON.parse(trimmed);
-            this.handlePayload(socket, payload);
+            payload = JSON.parse(trimmed);
         } catch (error) {
             this.onError(new Error(`Remote payload parse failed: ${error.message}`));
+            return;
+        }
+        try {
+            this.handlePayload(socket, payload);
+        } catch (error) {
+            this.onError(new Error(`Remote payload handler failed: ${error.message}`));
         }
     }
 
@@ -219,7 +244,7 @@ class RemoteAgentService {
         if (payload.type === 'hello_ack') {
             if (session.direction !== 'outgoing' || session.status !== 'pending_approval') return;
             this.clearPendingTimeout(session);
-            session.peer = { ...(session.peer || {}), ...(payload.profile || {}) };
+            session.peer = normalizeRemoteProfile(payload.profile, session.peer || {});
             session.capabilities = {
                 ...(session.capabilities || {}),
                 modelShareEnabled: Boolean(payload.capabilities?.modelShareEnabled),
@@ -237,8 +262,8 @@ class RemoteAgentService {
             this.clearPendingTimeout(session);
             session.status = 'rejected';
             session.lastEventAt = new Date().toISOString();
-            session.bannedUntil = payload.bannedUntil || '';
-            this.emitSystemMessage(session, 'system', payload.reason || 'Remote peer rejected the connection.');
+            session.bannedUntil = normalizeRemoteTimestamp(payload.bannedUntil, '');
+            this.emitSystemMessage(session, 'system', normalizeSystemText(payload.reason, 'Remote peer rejected the connection.'));
             socket.end();
             this.onStateChanged();
             return;
@@ -247,7 +272,7 @@ class RemoteAgentService {
         if (payload.type === 'hello_cancel') {
             if (session.status !== 'pending_approval') return;
             this.clearPendingTimeout(session);
-            this.emitSystemMessage(session, 'system', payload.reason || 'Peer cancelled the connection invitation.');
+            this.emitSystemMessage(session, 'system', normalizeSystemText(payload.reason, 'Peer cancelled the connection invitation.'));
             this.markDisconnected(session, 'remote_cancelled');
             if (session.socket && !session.socket.destroyed) session.socket.end();
             return;
@@ -256,7 +281,7 @@ class RemoteAgentService {
         if (payload.type === 'hello_timeout') {
             if (session.status !== 'pending_approval') return;
             this.clearPendingTimeout(session);
-            this.emitSystemMessage(session, 'system', payload.reason || 'Connection invitation timed out.');
+            this.emitSystemMessage(session, 'system', normalizeSystemText(payload.reason, 'Connection invitation timed out.'));
             this.markDisconnected(session, 'timed_out');
             if (session.socket && !session.socket.destroyed) session.socket.end();
             return;
@@ -269,14 +294,14 @@ class RemoteAgentService {
                 ...buildIdleModelShare(),
                 status: 'pending',
                 role: 'consumer',
-                requestedAt: payload.createdAt || new Date().toISOString(),
-                requestedBy: payload.requestedBy || peerLabel(session),
-                expiresAt: payload.expiresAt || '',
-                proxyToken: payload.proxyToken || '',
+                requestedAt: normalizeRemoteTimestamp(payload.createdAt, new Date().toISOString()),
+                requestedBy: normalizeBoundedRemoteString(payload.requestedBy) || peerLabel(session),
+                expiresAt: normalizeRemoteTimestamp(payload.expiresAt, ''),
+                proxyToken: normalizeBoundedRemoteString(payload.proxyToken),
                 provider: payload.provider || session.peer || null,
                 consumer: payload.consumer || session.local || null,
                 modelInfo: payload.modelInfo || payload.provider?.modelInfo || null,
-                note: payload.note || '',
+                note: normalizeSystemText(payload.note),
             };
             this.emitSystemMessage(session, 'system', `${session.modelShare.requestedBy} wants to share ${peerLabel(session, 'their AI')} with this machine.`);
             this.onStateChanged();
@@ -289,10 +314,10 @@ class RemoteAgentService {
                 ...(session.modelShare || {}),
                 status: payload.accept ? 'active' : 'rejected',
                 role: payload.accept ? 'provider' : 'none',
-                respondedAt: payload.createdAt || new Date().toISOString(),
-                respondedBy: payload.respondedBy || peerLabel(session),
-                proxyToken: payload.accept ? (payload.proxyToken || session.modelShare?.proxyToken || '') : '',
-                expiresAt: payload.accept ? (payload.expiresAt || session.modelShare?.expiresAt || '') : '',
+                respondedAt: normalizeRemoteTimestamp(payload.createdAt, new Date().toISOString()),
+                respondedBy: normalizeBoundedRemoteString(payload.respondedBy) || peerLabel(session),
+                proxyToken: payload.accept ? (normalizeBoundedRemoteString(payload.proxyToken) || session.modelShare?.proxyToken || '') : '',
+                expiresAt: payload.accept ? (normalizeRemoteTimestamp(payload.expiresAt, session.modelShare?.expiresAt || '')) : '',
                 provider: payload.provider || session.local || session.modelShare?.provider || null,
                 consumer: payload.accept ? (payload.consumer || session.peer || session.modelShare?.consumer || null) : null,
                 modelInfo: payload.modelInfo || session.modelShare?.modelInfo || null,
@@ -309,14 +334,14 @@ class RemoteAgentService {
             session.modelShare = {
                 ...buildIdleModelShare(),
                 status: 'idle',
-                cancelledAt: payload.createdAt || new Date().toISOString(),
-                cancelledBy: payload.cancelledBy || peerLabel(session),
+                cancelledAt: normalizeRemoteTimestamp(payload.createdAt, new Date().toISOString()),
+                cancelledBy: normalizeBoundedRemoteString(payload.cancelledBy) || peerLabel(session),
                 lastStatus: previousStatus,
             };
             this.emitSystemMessage(
                 session,
                 'system',
-                payload.reason || `${session.modelShare.cancelledBy} stopped model sharing.`
+                normalizeSystemText(payload.reason, `${session.modelShare.cancelledBy} stopped model sharing.`)
             );
             this.onStateChanged();
             return;
@@ -326,8 +351,8 @@ class RemoteAgentService {
             session.aiStatus = {
                 ...(session.aiStatus || buildIdleAiStatus()),
                 remoteAi: payload.status === 'thinking' ? 'thinking' : 'idle',
-                remoteAiLabel: payload.senderLabel || peerLabel(session, 'Remote AI'),
-                updatedAt: payload.createdAt || new Date().toISOString(),
+                remoteAiLabel: normalizeBoundedRemoteString(payload.senderLabel) || peerLabel(session, 'Remote AI'),
+                updatedAt: normalizeRemoteTimestamp(payload.createdAt, new Date().toISOString()),
             };
             session.lastEventAt = new Date().toISOString();
             this.onStateChanged();
@@ -344,13 +369,13 @@ class RemoteAgentService {
                 text: normalizeRemoteString(payload.text),
                 imageDataUrl: normalizeRemoteString(payload.imageDataUrl),
                 caption: normalizeRemoteString(payload.caption),
-                width: Number(payload.width) || 0,
-                height: Number(payload.height) || 0,
+                width: normalizeRemoteNumber(payload.width, { fallback: 0, min: 0 }),
+                height: normalizeRemoteNumber(payload.height, { fallback: 0, min: 0 }),
                 hasContent: payload.hasContent !== false,
-                revision: Number(payload.revision) || 0,
+                revision: normalizeRemoteNumber(payload.revision, { fallback: 0, min: 0 }),
                 target: normalizeRemoteString(payload.target) || 'remote-user',
                 locale: normalizeRemoteString(payload.locale),
-                createdAt: normalizeRemoteString(payload.createdAt) || new Date().toISOString(),
+                createdAt: normalizeRemoteTimestamp(payload.createdAt, new Date().toISOString()),
             };
             session.lastEventAt = new Date().toISOString();
             if (payload.type === 'chat_message' && message.senderType === 'ai') {
@@ -368,7 +393,7 @@ class RemoteAgentService {
         }
 
         if (payload.type === 'disconnect') {
-            this.emitSystemMessage(session, 'system', payload.reason || 'Remote peer disconnected.');
+            this.emitSystemMessage(session, 'system', normalizeSystemText(payload.reason, 'Remote peer disconnected.'));
             this.markDisconnected(session, 'remote_disconnect');
             if (session.socket && !session.socket.destroyed) session.socket.end();
         }
@@ -426,13 +451,16 @@ class RemoteAgentService {
             host,
             port: socket.remotePort || this.port,
             local: null,
-            peer: {
-                machineName: payload.machineName || payload.profile?.machineName || '',
-                userName: payload.userName || payload.profile?.userName || '',
-                agentName: payload.agentName || payload.profile?.agentName || '',
-                ip: payload.ip || payload.profile?.ip || normalizeIp(socket.remoteAddress),
-                locale: payload.locale || payload.profile?.locale || 'zh-TW',
-            },
+            peer: normalizeRemoteProfile(
+                {
+                    machineName: payload.machineName || payload.profile?.machineName,
+                    userName: payload.userName || payload.profile?.userName,
+                    agentName: payload.agentName || payload.profile?.agentName,
+                    ip: payload.ip || payload.profile?.ip,
+                    locale: payload.locale || payload.profile?.locale,
+                },
+                { ip: normalizeIp(socket.remoteAddress), locale: 'zh-TW' }
+            ),
             capabilities: {
                 modelShareEnabled: false,
             },
@@ -597,8 +625,8 @@ class RemoteAgentService {
 
     sendSystemMessage(sessionId, text = '', options = {}) {
         const session = this.requireActiveSession(sessionId);
-        const normalizedText = normalizeRemoteString(text);
-        const localText = normalizeRemoteString(options.localText) || normalizedText;
+        const normalizedText = normalizeSystemText(text);
+        const localText = normalizeSystemText(options.localText) || normalizedText;
         const message = {
             id: createId('msg'),
             type: 'system_message',
@@ -633,8 +661,8 @@ class RemoteAgentService {
             text: '',
             imageDataUrl: normalizeRemoteString(payload.imageDataUrl),
             caption: normalizeRemoteString(payload.caption),
-            width: Number(payload.width) || 0,
-            height: Number(payload.height) || 0,
+            width: normalizeRemoteNumber(payload.width, { fallback: 0, min: 0 }),
+            height: normalizeRemoteNumber(payload.height, { fallback: 0, min: 0 }),
             hasContent: payload.hasContent !== false,
             revision: session.localChalkboardRevision,
             target: 'remote-user',
@@ -768,7 +796,7 @@ class RemoteAgentService {
         const terminals = [...this.sessions.values()].filter((session) => isTerminalSessionStatus(session.status));
         if (terminals.length <= MAX_TERMINAL_SESSIONS) return;
         terminals
-            .sort((a, b) => String(a.lastEventAt || a.createdAt || '').localeCompare(String(b.lastEventAt || b.createdAt || '')))
+            .sort((a, b) => sessionSortTimestamp(a).localeCompare(sessionSortTimestamp(b)))
             .slice(0, terminals.length - MAX_TERMINAL_SESSIONS)
             .forEach((session) => this.sessions.delete(session.id));
     }
@@ -822,7 +850,7 @@ class RemoteAgentService {
             direction: 'local',
             senderType,
             senderLabel: 'System',
-            text,
+            text: normalizeSystemText(text),
             imageDataUrl: '',
             caption: '',
             target: 'remote-user',
@@ -852,7 +880,15 @@ class RemoteAgentService {
             sessions: [...this.sessions.values()].map((session) => this.toClientSession(session)),
             pendingApprovals: [...this.sessions.values()]
                 .filter((session) => session.status === 'pending_approval' && session.direction === 'incoming')
-                .map((session) => this.toClientSession(session)),
+                .map((session) => ({
+                    id: session.id,
+                    host: normalizeBoundedRemoteString(session.host, 64),
+                    machineName: normalizeBoundedRemoteString(session.peer?.machineName),
+                    userName: normalizeBoundedRemoteString(session.peer?.userName),
+                    agentName: normalizeBoundedRemoteString(session.peer?.agentName),
+                    ip: normalizeBoundedRemoteString(session.peer?.ip) || normalizeBoundedRemoteString(session.host, 64),
+                    pendingExpiresAt: normalizeRemoteTimestamp(session.pendingExpiresAt, ''),
+                })),
         };
     }
 

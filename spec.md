@@ -202,6 +202,9 @@ browser ──── public/index.html
 | POST | `/api/todo/import` | 匯入任務清單（回傳最新 `todoList`，同樣不含 `logs`）；有 running task 時拒絕整批取代；元素或 log 條目不良時整批拒絕且不寫檔；匯入的 `running` 任務會被 reconciled 為 `failed` |
 | GET | `/api/todo/export` | 完整匯出 payload `{ exportedAt, agentVersion, tasks }`（含各任務 `logs`，**無 `success` 欄位**）；瀏覽器 fallback 匯出必須使用此端點 |
 | POST | `/api/todo/export-file` | 以原生 Windows 另存新檔寫出完整匯出檔；使用者取消時回 `cancelled` |
+| GET | `/api/remote/profile` | 取得本機遠端身分 profile |
+| POST | `/api/remote/profile` | 更新本機遠端身分 profile；已知欄位非字串時回 400 JSON，寫入前正規化並只保留 5 個已知鍵 |
+| GET | `/api/remote/state` | 遠端 session 與待確認邀請（`pendingApprovals` 僅 7 欄摘要）；`?since=` 與目前版本相同時只回 `unchanged` |
 
 ---
 
@@ -1120,3 +1123,32 @@ $true
 
 
 
+
+## 28. 2026.11.30 遠端資料邊界正規化規格
+
+### 28.1 單一正規化模組
+- 遠端 profile 與 session metadata 的正規化必須集中於 `src/remote-profile.js`，不得在 routes、service 與前端各自重寫規則。
+- `REMOTE_PROFILE_LIMITS` 固定為 `machineName` / `userName` / `agentName` 256、`ip` 64、`locale` 32 字元。
+- 字串正規化必須先將控制字元轉為空白、trim、截斷至上限、再 trimEnd；route、save、load 反覆正規化必須收斂，不得逐次縮短。
+- 時間欄位必須先通過 `Date.parse` 有限值檢查；數值欄位必須拒絕非有限值並套用 min／max；物件、布林或 coercion trap 一律視為無效值。
+
+### 28.2 協定進出邊界
+- `hello` / `hello_ack` profile、`hello_reject` / `hello_cancel` / `hello_timeout` / `disconnect` 原因、`model_share_*` 欄位、`ai_status` 標籤與時間、Chalkboard 與畫面寬高／revision、IP 都必須在寫入 session 或回呼下游前正規化。
+- `hello_ack` 的 `acceptedBy` 不得覆寫本機 `session.local`；本機身分只由 `connect()` / `respondToSession()` 決定。
+- `pendingApprovals` 只外送摘要（id、host、machineName、userName、agentName、ip、pendingExpiresAt），不得包含 `messages`、歷史或內部欄位。
+- `handleSocketData()` 必須區分 JSON 解析失敗（`Remote payload parse failed`）與 handler 例外（`Remote payload handler failed`）；單一 handler 拋錯不得吞掉同一 chunk 後續訊框。
+- 本機 `sendSystemMessage()` 文字上限 512；`sendChatMessage()` 明文不得截斷。協定幀格式、session 名額、訊息位元組預算與 Chalkboard revision 語意不得變更。
+
+### 28.3 本機 profile 與 API
+- `POST /api/remote/profile` 對已知欄位收到非字串時必須回 400 JSON，且不得寫入磁碟。
+- 寫入前必須正規化並只保留 5 個已知欄位；未知欄位不得落地。超長或含控制字元的輸入必須先收斂再儲存。
+- `loadRemoteProfile()` 讀到壞型別或未知鍵時必須逐欄 fallback 並保留其他合法欄位，不得整份退回預設值。
+
+### 28.4 消費者容錯
+- prompt 組字、硬體狀態回覆、磁碟摘要、Chalkboard context 與 peer continuation 必須容忍壞型別並使用安全 fallback；磁碟摘要遇壞值須降級為 `0GB`，不得整段拋錯。
+- 前端 `escapeHtml()` 只接受 string／number／boolean；`getSecondsRemaining()` 必須驗證日期；mention、排序、hint、sender 與 render signature 必須以正規化字串運作，彈窗只讀摘要欄位。
+
+### 28.5 驗收方式
+- 協定與持久化行為以真實 `RemoteAgentService`、假 socket 與真實 server harness 驗證；不得啟動真實 PowerShell、外掛或安裝。
+- 前端行為以 `public/app.js` 真實函式搭配最小 DOM 驗證；彈窗以 7 欄摘要重現，壞日期倒數為空且不拋錯。
+- 突變探針至少涵蓋：移除 `trimEnd` 收斂、保留未知 profile 鍵、彈窗改讀完整 session、`escapeHtml` 對任意值 `String()`、`Date.parse(String(value))`、移除 profile route 型別守門、`pendingApprovals` 回到完整 session。

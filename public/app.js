@@ -1896,7 +1896,7 @@ function getMentionHighlightNames() {
         session?.peer?.userName,
         session?.peer?.agentName,
     ]
-        .map((item) => String(item || '').trim())
+        .map((item) => normalizeRemoteDisplayString(item).trim())
         .filter(Boolean)
         .filter((item, index, array) => array.findIndex((value) => value.toLowerCase() === item.toLowerCase()) === index);
 }
@@ -1941,8 +1941,8 @@ function highlightMentionsInHtml(html = '', names = []) {
 
 function getSortedRemoteSessions() {
     return [...(remoteState.sessions || [])].sort((a, b) => {
-        const aTime = new Date(a.lastEventAt || a.createdAt || 0).getTime();
-        const bTime = new Date(b.lastEventAt || b.createdAt || 0).getTime();
+        const aTime = Date.parse(normalizeRemoteDisplayString(a.lastEventAt) || normalizeRemoteDisplayString(a.createdAt)) || 0;
+        const bTime = Date.parse(normalizeRemoteDisplayString(b.lastEventAt) || normalizeRemoteDisplayString(b.createdAt)) || 0;
         return bTime - aTime;
     });
 }
@@ -2180,7 +2180,7 @@ function getMentionParticipants() {
     const session = getActiveRemoteSession();
     const candidates = [];
     const addCandidate = (name, role) => {
-        const normalized = String(name || '').trim();
+        const normalized = normalizeRemoteDisplayString(name).trim();
         if (!normalized) return;
         if (candidates.some((item) => item.name.toLowerCase() === normalized.toLowerCase())) return;
         candidates.push({ name: normalized, role });
@@ -2189,7 +2189,7 @@ function getMentionParticipants() {
     addCandidate(remoteProfile?.agentName || remoteProfile?.machineName, 'Local AI');
     addCandidate(session?.peer?.userName, 'Remote User');
     addCandidate(session?.peer?.agentName, 'Remote AI');
-    return candidates.filter((item) => item.name.toLowerCase() !== String(remoteProfile?.userName || '').trim().toLowerCase());
+    return candidates.filter((item) => item.name.toLowerCase() !== normalizeRemoteDisplayString(remoteProfile?.userName).trim().toLowerCase());
 }
 
 function hideMentionMenu() {
@@ -2250,8 +2250,12 @@ function getActiveRemoteSession() {
     return sessions.find((session) => session.id === selectedRemoteSessionId) || null;
 }
 
+function normalizeRemoteDisplayString(value = '') {
+    return typeof value === 'string' ? value : '';
+}
+
 function getSecondsRemaining(isoTime = '') {
-    const target = Date.parse(String(isoTime || ''));
+    const target = Date.parse(normalizeRemoteDisplayString(isoTime));
     if (!Number.isFinite(target)) return 0;
     return Math.max(0, Math.ceil((target - Date.now()) / 1000));
 }
@@ -2289,9 +2293,9 @@ function getRemoteConnectButtonText(session = null) {
 
 function buildRemoteHintText(session = null) {
     if (!session) return t('remote.waitingHint');
-    const host = session.peer?.ip || session.host || '';
-    const machine = session.peer?.machineName || session.host || '';
-    const user = session.peer?.userName || '';
+    const host = normalizeRemoteDisplayString(session.peer?.ip) || normalizeRemoteDisplayString(session.host);
+    const machine = normalizeRemoteDisplayString(session.peer?.machineName) || normalizeRemoteDisplayString(session.host);
+    const user = normalizeRemoteDisplayString(session.peer?.userName);
 
     if (session.status === 'pending_approval') {
         const countdown = formatRemoteCountdown(session.pendingExpiresAt);
@@ -2349,7 +2353,7 @@ function switchChatMode(mode) {
     chatInput.placeholder = activeChatMode === 'local'
         ? t('chat.placeholder')
         : (getActiveRemoteSession()
-            ? `${t('remote.connected')} - ${getActiveRemoteSession()?.peer?.machineName || getActiveRemoteSession()?.host || ''}`
+            ? `${t('remote.connected')} - ${normalizeRemoteDisplayString(getActiveRemoteSession()?.peer?.machineName) || normalizeRemoteDisplayString(getActiveRemoteSession()?.host)}`
             : t('remote.waitingHint'));
     if (activeChatMode === 'local') {
         renderLocalSessionControls();
@@ -2367,14 +2371,14 @@ function renderRemotePopup() {
         return;
     }
 
-    pendingRemoteRequestId = pending.id;
+    pendingRemoteRequestId = normalizeRemoteDisplayString(pending.id);
     remoteRequestTitle.textContent = t('remote.requestTitle');
     remoteRequestSummary.textContent = t('remote.requestSummary');
     remoteRequestDetails.textContent = t('remote.connectDetails', {
-        machineName: pending.peer?.machineName || 'Unknown',
-        userName: pending.peer?.userName || 'Unknown',
-        agentName: pending.peer?.agentName || 'Unknown',
-        ip: pending.peer?.ip || pending.host || 'Unknown',
+        machineName: normalizeRemoteDisplayString(pending.machineName) || 'Unknown',
+        userName: normalizeRemoteDisplayString(pending.userName) || 'Unknown',
+        agentName: normalizeRemoteDisplayString(pending.agentName) || 'Unknown',
+        ip: normalizeRemoteDisplayString(pending.ip) || normalizeRemoteDisplayString(pending.host) || 'Unknown',
     });
     if (remoteRequestTimeout) {
         remoteRequestTimeout.textContent = formatRemoteCountdown(pending.pendingExpiresAt);
@@ -2384,7 +2388,7 @@ function renderRemotePopup() {
 
 function formatRemoteSender(message = {}) {
     if (message.senderType === 'system') return 'System';
-    return message.senderLabel || (message.senderType === 'ai' ? (currentLocale === 'en-US' ? 'AI' : 'AI') : (currentLocale === 'en-US' ? 'User' : '使用者'));
+    return normalizeRemoteDisplayString(message.senderLabel) || (message.senderType === 'ai' ? (currentLocale === 'en-US' ? 'AI' : 'AI') : (currentLocale === 'en-US' ? 'User' : '使用者'));
 }
 
 function shouldRenderRemoteMessage(message = {}) {
@@ -2397,13 +2401,13 @@ function buildRemoteRenderSignature(session = null) {
     if (!session) return 'no-session';
     const lastMessage = Array.isArray(session.messages) && session.messages.length > 0 ? session.messages[session.messages.length - 1] : null;
     return [
-        session.id || '',
-        session.status || '',
+        normalizeRemoteDisplayString(session.id),
+        normalizeRemoteDisplayString(session.status),
         session.messages?.length || 0,
-        lastMessage?.id || '',
-        session.aiStatus?.localAi || '',
-        session.aiStatus?.remoteAi || '',
-        session.aiStatus?.updatedAt || '',
+        normalizeRemoteDisplayString(lastMessage?.id),
+        normalizeRemoteDisplayString(session.aiStatus?.localAi),
+        normalizeRemoteDisplayString(session.aiStatus?.remoteAi),
+        normalizeRemoteDisplayString(session.aiStatus?.updatedAt),
     ].join('|');
 }
 
@@ -9097,7 +9101,8 @@ function getChatMaxWidth() {
 }
 
 function escapeHtml(str) {
-    return String(str)
+    const text = (typeof str === 'string' || typeof str === 'number' || typeof str === 'boolean') ? String(str) : '';
+    return text
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
         .replace(/>/g, '&gt;')

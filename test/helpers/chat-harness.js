@@ -298,7 +298,7 @@ function createChatHarness({ seedFiles = {}, playwright, executor, sops, initial
     });
     const realFiles = new Set([
         SERVER,
-        ...['pure.js', 'local-api-security.js', 'native-dialogs.js', 'task-run-log.js', 'remote-ai-queue.js', 'atomic-temp.js', 'agent/actions.js', 'agent/consent.js',
+        ...['pure.js', 'local-api-security.js', 'native-dialogs.js', 'task-run-log.js', 'remote-ai-queue.js', 'remote-profile.js', 'atomic-temp.js', 'agent/actions.js', 'agent/consent.js',
             'agent/loop-budget.js', 'agent/prompts.js', 'agent/sop-templates.js'].map((file) => path.join(ROOT, 'src', file)),
     ]);
     const injected = new Map([
@@ -348,6 +348,11 @@ function createChatHarness({ seedFiles = {}, playwright, executor, sops, initial
 module.exports = {
     app,
     buildOnDemandSkillAndSopContext,
+    buildLocalAgentContext,
+    buildLocalHardwareStatusReply,
+    buildLatestChalkboardContext,
+    buildPeerAiContinuationText,
+    getRemoteProfile,
     setBrowserOperation(operation) { runBrowserUseOperation = operation; },
     setSopAction(id, action) {
         sopStateCache.set(id, { state: { installed: action === 'uninstall', supportsUninstall: true, recommendedAction: action } });
@@ -393,6 +398,11 @@ module.exports = {
     };
     return {
         app: captured.app, buildOnDemandSkillAndSopContext: captured.buildOnDemandSkillAndSopContext,
+        buildLocalAgentContext: captured.buildLocalAgentContext,
+        buildLocalHardwareStatusReply: captured.buildLocalHardwareStatusReply,
+        buildLatestChalkboardContext: captured.buildLatestChalkboardContext,
+        buildPeerAiContinuationText: captured.buildPeerAiContinuationText,
+        getRemoteProfile: captured.getRemoteProfile,
         sandboxRoot, sourceHashes,
         fixtures: clone(fixtures), llmCalls, healthCalls, browserCalls, executorCalls, consoleEntries, modelSwitches,
         setReplies(next) {

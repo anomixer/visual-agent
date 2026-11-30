@@ -5,6 +5,44 @@
 
 ---
 
+## 2026.11.30 — 第七十二階段：遠端 metadata 與本機 profile 一律先正規化再進入狀態
+
+> 接續 2026.11.29 第七十一階段；本輪以真實 `RemoteAgentService`、真實 server harness 與真實前端函式，修正遠端 peer 只要送出非字串欄位，就能讓 session 以外的消費者（prompt 組字、硬體回覆、磁碟摘要、Chalkboard context、前端彈窗）拋 `TypeError`，以及 `pendingApprovals` 把整個 session（含歷史）外送、`remote-profile.json` 可被寫入壞型別的問題。版本維持 `2026.8.7`。
+
+### 症狀與重現
+- 第三十九～四十八階段只保護遠端訊息本體；session metadata（`peer`、`aiStatus`、`bannedUntil`、`pendingExpiresAt`、`modelShare` 等）與 `hello` profile 仍可能保留物件、數字或布林值。`{ toString: 1, valueOf: 2 }` 這種 coercion trap 在字串內插、`String()` 或 `Date.parse()` 會直接拋 `TypeError: Cannot convert object to primitive value`。
+- `hello_ack` 直接把 `payload.profile` 併入 `session.peer`；對方可送 15 MiB 的 `agentName`，`getState()` 每次版本變更都重新序列化整份字串。`pendingApprovals` 原本外送完整 session，連 `messages`（含 base64 圖片）與內部欄位都一起送到前端。
+- `GET /api/remote/state` 下游的 `buildLocalAgentContext()`、`buildLocalHardwareStatusReply()`、`buildLatestChalkboardContext()`、`buildPeerAiContinuationText()` 都會對這些欄位做字串內插；磁碟摘要對 `volume.name/free/size` 直接運算，壞值會讓硬體回覆整段拋錯。
+- `POST /api/remote/profile` 只讀欄位、不檢查型別；`loadRemoteProfile()`／`saveRemoteProfile()` 也原樣信任磁碟 JSON，手動改壞或舊版寫入的 `remote-profile.json` 可讓整個 profile 回退成預設值。
+- 前端 `renderRemotePopup()` 從完整 session 讀 peer 欄位；`escapeHtml()`、`getSecondsRemaining()`、`formatRemoteSender()`、mention 與排序 helper 對非字串值會拋錯或輸出 `[object Object]`。
+- `handlePayload()` 的單一 handler 例外會中斷同一段 chunk 的後續訊框，且與 JSON parse 失敗共用同一訊息，難以診斷。
+- `sendSystemMessage()` 沒有長度上限，本機端可寫入任意長度的系統訊息。
+
+### 修正
+- 新增 `src/remote-profile.js`：`REMOTE_PROFILE_LIMITS`（machineName／userName／agentName 256、ip 64、locale 32）、`normalizeBoundedRemoteString()`（控制字元轉空白 → trim → slice → trimEnd，確保 route／save／load 反覆正規化會收斂而不逐次縮短）、`normalizeRemoteTimestamp()`（`Date.parse` 有限值才保留）、`normalizeRemoteNumber()`（有限值檢查與 min／max clamp）、`normalizeRemoteProfile()`（只迭代已知鍵、逐欄 fallback、丟棄未知鍵）。
+- `src/remote-agent.js` 所有進出 metadata 改走此模組：`hello`／`hello_ack` profile、`hello_reject`／`hello_cancel`／`hello_timeout`／`disconnect` 原因、`model_share_*` 欄位、`ai_status` 標籤與時間、Chalkboard／畫面寬高與 revision、`normalizeIp()`；`sessionSortTimestamp()` 先驗證再排序。`pendingApprovals` 改為 7 欄摘要（id、host、machineName、userName、agentName、ip、pendingExpiresAt）。`handleSocketData()` 將 handler 例外（`Remote payload handler failed`）與 JSON 解析失敗（`Remote payload parse failed`）分開，handler 拋錯不再吞掉同 chunk 後續訊框。`sendSystemMessage()` 的本機系統文字上限 512；`sendChatMessage()` 明文不截斷。
+- `src/server.js`：profile 載入／儲存先正規化並只保留 5 個已知欄位；`POST /api/remote/profile` 對已知欄位非字串回 400 JSON；prompt 組字、硬體回覆、磁碟摘要與 Chalkboard context 都容忍壞型別並使用安全 fallback。
+- `public/app.js`：新增 `normalizeRemoteDisplayString()`；`escapeHtml()` 只接受 string／number／boolean；`getSecondsRemaining()` 驗證日期；彈窗改讀 7 欄摘要；mention、排序、hint、sender 與 render signature 全部以正規化字串運作。
+- 未變更協定幀格式、session 名額、訊息位元組預算、Chalkboard revision 或 remote AI 佇列語意。
+
+### 測試與驗收
+- 新增 `test/remote-boundary.test.js` 18 項：正規化收斂與未知鍵丟棄、`hello` profile 逐欄 bounded、15 MiB `agentName` 不得放大留存狀態、壞 `hello_ack` 不得部分啟用、handler／parse 錯誤分流、`ai_status`／`disconnect` bounded、`pendingApprovals` 僅 7 欄、磁碟 `BAD` 值降級為 `Disk: 0GB free / 0GB total`、peer continuation 與 Chalkboard context 容錯、數值 coercion trap、terminal prune 與 legacy model share、本機系統文字 512 但聊天訊息不截斷、前端 helper 與彈窗讀摘要。
+- `test/remote-profile-atomic.test.js` 增為 10 項：非字串欄位回 400 且磁碟位元組不變、壞持久化欄位逐欄 fallback、超長值在落地前 bounded 且未知鍵不保存。
+- `test/remote-message-types.test.js` 4 項維持，harness 補 `normalizeRemoteDisplayString`；`test/helpers/chat-harness.js` 將 `remote-profile.js` 列入真實模組 allowlist，並匯出 5 個 prompt／profile 函式供測試。
+- 7 個突變探針全數被攔下：移除 `trimEnd` 收斂、保留未知 profile 鍵、彈窗改讀完整 session 欄位、`escapeHtml` 對任意值 `String()`、`Date.parse(String(value))`、移除 route 型別守門、`pendingApprovals` 回到完整 session。探針後 8 個檔案位元組還原。
+- 聚焦測試 29／29；相關批次 241／241。`npm test`：28 個 JS 語法、**75 支測試檔**與 server smoke 全綠。
+- 隔離 backend HTTP：非字串已知欄位回 400 JSON、超長值收斂（`'m\n'` 被攤平）且長度 ≤ 256、未知欄位不落地、`remote-profile.json` 僅剩 5 個已知鍵。
+- 隔離瀏覽器：7 欄摘要可正確渲染 peer 欄位，壞日期倒數為空且不拋錯，helper 皆不拋錯，console 0 error／0 warn，33 個 fetch／XHR 全數低於 400。
+- 驗收後已停止隔離 server、刪除暫存 profile 與探針檔；未啟動真實 PowerShell、外掛、安裝或提權，也未讀寫使用者真實 APPDATA。
+- `src/remote-profile.js` SHA256 `85b4f2fabb6106b6cf8bf123a31ff0b2a5840cf9299a72f67ff4669d46635893`；`src/remote-agent.js` `55a8fe28c05d5af4c4000d2d232e7cb61a4ae96ccca10c92033767158393c730`；`src/server.js` `5eb6390149e96ffe982e584f662efb69b929395cf0c9a559dc1b2216bfe577f6`；`public/app.js` `3d750dda0ae1dd230eedc993cb0dbbf86a350ec449f0d46a55d0ec4e3f5aab7d`；`test/remote-boundary.test.js` `14e27bde2274a8991e91c80e6f0d667e05bd81aa922fb230e5b73c20982ce158`；`test/remote-profile-atomic.test.js` `74dc86f273140200b206fff27bd0d7a898e6c6951ffd275ccca86ad86a26ab16`；`test/remote-message-types.test.js` `79cfbba74e76976f016ff4aa61ec7c505aaaa0af421e793255f1c4bfa16da248`；`test/helpers/chat-harness.js` `6b250964eb011e79652b8484599a4b199856dca6972fbc9913e531aedb6bc629`。
+
+### 尚未完成
+- 本輪為協定與資料邊界驗證，未做雙機實機驗收；防火牆、IPv6、真實斷線重連與雙機 Chalkboard revision 仍待實機。
+- peer 已接受工作的撤銷仍需協定支援；`task.logs` 保留政策未觸及。
+- UAC elevated process-tree、Vision 與乾淨 Windows EXE 仍須實機驗收。
+
+---
+
 ## 2026.11.29 — 第七十一階段：IPv4-mapped IPv6 不再繞過 SSRF 封鎖
 
 > 接續同日第七十階段；本輪以真實 `src/safe-fetch.js`、ephemeral loopback HTTP 與可控 DNS／HTTP transport，修正可用 IPv4-mapped IPv6 十六進位寫法存取本機服務的 SSRF 繞過。版本維持 `2026.8.7`。

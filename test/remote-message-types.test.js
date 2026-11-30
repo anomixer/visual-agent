@@ -176,7 +176,7 @@ test('remote rendering tolerates malformed text and caption fields', () => {
         appendChatBubble: (_role, text) => bubbles.push(text),
     };
     vm.createContext(context);
-    vm.runInContext(['formatRemoteSender', 'shouldRenderRemoteMessage', 'renderRemoteMessages'].map(extractFunction).join('\n'), context);
+    vm.runInContext(['normalizeRemoteDisplayString', 'formatRemoteSender', 'shouldRenderRemoteMessage', 'renderRemoteMessages'].map(extractFunction).join('\n'), context);
 
     assert.doesNotThrow(() => context.renderRemoteMessages());
     assert.deepEqual(bubbles, ['已傳送畫面', '已傳送畫面', '', 'valid caption']);

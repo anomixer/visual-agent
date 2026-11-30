@@ -34,6 +34,13 @@ const { SOPExecutor } = require('./sop-executor');
 const llm = require('./llm');
 const { getSystemHealth } = require('./system');
 const { DEFAULT_REMOTE_PORT, RemoteAgentService, getLocalIPv4List } = require('./remote-agent');
+const {
+    REMOTE_PROFILE_LIMITS,
+    normalizeBoundedRemoteString,
+    normalizeRemoteNumber,
+    normalizeRemoteProfile,
+    normalizeRemoteTimestamp,
+} = require('./remote-profile');
 const { createLocalApiSecurity } = require('./local-api-security');
 const { safeFetchText } = require('./safe-fetch');
 // 純函式集（自本檔抽出，見 src/pure.js）— 解構回本地綁定，原有呼叫點不需改動。
@@ -174,26 +181,21 @@ function loadRemoteProfile() {
     const fallback = buildDefaultRemoteProfile();
     try {
         if (!fs.existsSync(REMOTE_PROFILE_FILE)) {
-            fs.writeFileSync(REMOTE_PROFILE_FILE, JSON.stringify(fallback, null, 2), 'utf8');
-            return fallback;
+            const initial = normalizeRemoteProfile(fallback, fallback);
+            fs.writeFileSync(REMOTE_PROFILE_FILE, JSON.stringify(initial, null, 2), 'utf8');
+            return initial;
         }
 
         const parsed = JSON.parse(fs.readFileSync(REMOTE_PROFILE_FILE, 'utf8'));
-        return {
-            ...fallback,
-            ...parsed,
-            ip: (parsed?.ip || fallback.ip || '').trim() || fallback.ip,
-        };
+        return normalizeRemoteProfile(parsed, fallback);
     } catch {
-        return fallback;
+        return normalizeRemoteProfile({}, fallback);
     }
 }
 
 function saveRemoteProfile(profile = {}) {
-    const merged = {
-        ...buildDefaultRemoteProfile(),
-        ...profile,
-    };
+    const defaults = buildDefaultRemoteProfile();
+    const merged = normalizeRemoteProfile({ ...defaults, ...profile }, defaults);
     // 與 config.json 相同：寫入中途失敗不可留下半截 JSON，否則下次啟動只剩預設名稱。
     const tempFile = `${REMOTE_PROFILE_FILE}.${process.pid}.tmp`;
     try {
@@ -782,22 +784,25 @@ function queueSopTaskById(sopsWithState = [], sopId = '', description = 'Schedul
 }
 
 function buildLocalAgentContext(sessionSummary = null) {
-    const profile = getRemoteProfile();
+    const profile = normalizeRemoteProfile(getRemoteProfile(), buildDefaultRemoteProfile());
+    const provider = normalizeBoundedRemoteString(llm.getCurrentProvider(), 128) || 'Unknown';
+    const model = normalizeBoundedRemoteString(llm.getCurrentModel(), 256) || 'Unknown';
     const lines = [
-        `Current AI agent name: ${profile.agentName}`,
-        `Current machine name: ${profile.machineName}`,
-        `Current Windows user name: ${profile.userName}`,
-        `Current machine IP: ${profile.ip}`,
-        `Current AI provider: ${llm.getCurrentProvider() || 'Unknown'}`,
-        `Current AI model: ${llm.getCurrentModel() || 'Unknown'}`,
-        `Identity rule: address the local human as ${profile.userName}; refer to yourself as ${profile.machineName}. Do not use generic "使用者你好".`,
+        `Current AI agent name: ${profile.agentName || 'Unknown'}`,
+        `Current machine name: ${profile.machineName || 'Unknown'}`,
+        `Current Windows user name: ${profile.userName || 'Unknown'}`,
+        `Current machine IP: ${profile.ip || 'Unknown'}`,
+        `Current AI provider: ${provider}`,
+        `Current AI model: ${model}`,
+        `Identity rule: address the local human as ${profile.userName || 'the local user'}; refer to yourself as ${profile.machineName || 'this machine'}. Do not use generic "使用者你好".`,
     ];
 
-    if (sessionSummary?.peer) {
-        lines.push(`Connected remote machine name: ${sessionSummary.peer.machineName || 'Unknown'}`);
-        lines.push(`Connected remote user name: ${sessionSummary.peer.userName || 'Unknown'}`);
-        lines.push(`Connected remote AI name: ${sessionSummary.peer.agentName || 'Unknown'}`);
-        lines.push(`Connected remote IP: ${sessionSummary.peer.ip || sessionSummary.host || 'Unknown'}`);
+    const peer = sessionSummary?.peer;
+    if (peer) {
+        lines.push(`Connected remote machine name: ${normalizeBoundedRemoteString(peer.machineName) || 'Unknown'}`);
+        lines.push(`Connected remote user name: ${normalizeBoundedRemoteString(peer.userName) || 'Unknown'}`);
+        lines.push(`Connected remote AI name: ${normalizeBoundedRemoteString(peer.agentName) || 'Unknown'}`);
+        lines.push(`Connected remote IP: ${normalizeBoundedRemoteString(peer.ip, 64) || normalizeBoundedRemoteString(sessionSummary.host, 64) || 'Unknown'}`);
     }
 
     return lines.join('\n');
@@ -821,19 +826,20 @@ function getCachedOrDefaultSopState(sop = {}) {
 }
 
 async function buildLocalHardwareStatusReply(locale = 'zh-TW', health) {
-    const profile = getRemoteProfile();
+    const profile = normalizeRemoteProfile(getRemoteProfile(), buildDefaultRemoteProfile());
+    const machineName = profile.machineName || 'this machine';
     const ramTotal = Math.round(os.totalmem() / 1024 / 1024 / 1024);
     const ramFree = Math.round(os.freemem() / 1024 / 1024 / 1024);
     const diskLines = buildDiskLinesFromHealth(health, locale);
     if (locale === 'en-US') {
         return [
-            `On ${profile.machineName}:`,
+            `On ${machineName}:`,
             `- RAM: ${ramTotal - ramFree}GB used / ${ramTotal}GB total, ${ramFree}GB free`,
             ...diskLines.map((line) => `- ${line}`),
         ].join('\n');
     }
     return [
-        `${profile.machineName} 這台電腦：`,
+        `${machineName} 這台電腦：`,
         `- RAM：已用 ${ramTotal - ramFree}GB / 總共 ${ramTotal}GB，剩餘 ${ramFree}GB`,
         ...diskLines.map((line) => `- ${line}`),
     ].join('\n');
@@ -1266,11 +1272,18 @@ function buildAgentLoopContinuePrompt(locale = 'zh-TW', turn = 1, forceFinal = f
         : `[Agent Loop 第 ${turn} 回合] 若工具結果已有足夠事實，請直接給完整答案；只有缺內容時才輸出 ACTION。禁止只輸出控制碼或空話。`;
 }
 
+function formatVolumeName(volume = {}) {
+    return normalizeBoundedRemoteString(volume.name, 64)
+        || normalizeBoundedRemoteString(volume.label, 64)
+        || normalizeBoundedRemoteString(volume.deviceId, 64)
+        || 'Disk';
+}
+
 function formatDiskFreePart(health = null) {
     const volumeList = Array.isArray(health?.disk?.volumes) ? health.disk.volumes : [];
     if (!volumeList.length) return 'Unknown';
     return volumeList
-        .map((v) => `${v.name || v.label || 'Disk'} ${Math.round((Number(v.free) || 0) / 1024 / 1024 / 1024)}GB / ${Math.round((Number(v.size) || 0) / 1024 / 1024 / 1024)}GB free`)
+        .map((v = {}) => `${formatVolumeName(v)} ${Math.round(normalizeRemoteNumber(v.free, { fallback: 0, min: 0 }) / 1024 / 1024 / 1024)}GB / ${Math.round(normalizeRemoteNumber(v.size, { fallback: 0, min: 0 }) / 1024 / 1024 / 1024)}GB free`)
         .join('; ');
 }
 
@@ -1279,28 +1292,31 @@ function buildDiskLinesFromHealth(health = null, locale = 'zh-TW') {
     if (!volumes.length) {
         return [locale === 'en-US' ? 'Disk free space: Unknown' : '磁碟剩餘空間：Unknown'];
     }
-    return volumes.map((v) => {
-        const name = v.name || v.label || v.deviceId || 'Disk';
-        const free = Math.round((Number(v.free) || 0) / 1024 / 1024 / 1024);
-        const size = Math.round((Number(v.size) || 0) / 1024 / 1024 / 1024);
+    return volumes.map((v = {}) => {
+        const name = formatVolumeName(v);
+        const free = Math.round(normalizeRemoteNumber(v.free, { fallback: 0, min: 0 }) / 1024 / 1024 / 1024);
+        const size = Math.round(normalizeRemoteNumber(v.size, { fallback: 0, min: 0 }) / 1024 / 1024 / 1024);
         return `${name}: ${free}GB free / ${size}GB total`;
     });
 }
 
 function buildLatestChalkboardContext(session = null, locale = 'zh-TW') {
-    const latest = [...(session?.messages || [])]
+    const messages = Array.isArray(session?.messages) ? session.messages : [];
+    const latest = [...messages]
         .reverse()
-        .find((item) => item.type === 'chalkboard_state' && item.imageDataUrl);
+        .find((item) => item && item.type === 'chalkboard_state' && item.imageDataUrl);
     if (!latest) {
         return locale === 'en-US'
             ? 'No recent Chalkboard sync has been received in this session.'
             : '此連線目前沒有最近的 Chalkboard 同步紀錄。';
     }
-    const sender = latest.senderLabel || (latest.direction === 'incoming' ? 'Remote peer' : 'Local peer');
-    const caption = String(latest.caption || '').trim();
+    const sender = normalizeBoundedRemoteString(latest.senderLabel, 64)
+        || (latest.direction === 'incoming' ? 'Remote peer' : 'Local peer');
+    const caption = normalizeBoundedRemoteString(latest.caption, 512);
+    const updatedAt = normalizeRemoteTimestamp(latest.createdAt, locale === 'en-US' ? 'unknown time' : '未知時間');
     return locale === 'en-US'
-        ? `Latest Chalkboard sync: updated by ${sender} at ${latest.createdAt || 'unknown time'}. ${caption || 'Review the latest synced Chalkboard state before answering if the task depends on shared notes.'} If you write to Chalkboard now, preserve this board, use clear:false, and add only a coordinated supplement.`
-        : `最新 Chalkboard 同步：由 ${sender} 於 ${latest.createdAt || '未知時間'} 更新。${caption || '若回答依賴共同筆記，請先參考最新同步過來的 Chalkboard 狀態。'}`;
+        ? `Latest Chalkboard sync: updated by ${sender} at ${updatedAt}. ${caption || 'Review the latest synced Chalkboard state before answering if the task depends on shared notes.'} If you write to Chalkboard now, preserve this board, use clear:false, and add only a coordinated supplement.`
+        : `最新 Chalkboard 同步：由 ${sender} 於 ${updatedAt} 更新。${caption || '若回答依賴共同筆記，請先參考最新同步過來的 Chalkboard 狀態。'}`;
 }
 
 function shouldInvitePeerAiContinuation(text = '') {
@@ -1310,11 +1326,16 @@ function shouldInvitePeerAiContinuation(text = '') {
 }
 
 function buildPeerAiContinuationText(session = null, aiText = '', locale = 'zh-TW') {
-    const peerName = session?.peer?.agentName || session?.peer?.machineName || 'Remote AI';
-    const localName = session?.local?.agentName || session?.local?.machineName || 'Local AI';
+    const peerName = normalizeBoundedRemoteString(session?.peer?.agentName)
+        || normalizeBoundedRemoteString(session?.peer?.machineName)
+        || 'Remote AI';
+    const localName = normalizeBoundedRemoteString(session?.local?.agentName)
+        || normalizeBoundedRemoteString(session?.local?.machineName)
+        || 'Local AI';
+    const text = typeof aiText === 'string' ? aiText : '';
     return locale === 'en-US'
-        ? `Teammate handoff from ${localName}: ${aiText}\n\nPlease continue the collaboration now. If the Chalkboard already has a board/grid/coordinates, do not redraw or redefine it. Preserve the existing shared definition, use clear:false, and only update your move/status or a coordinated supplement.`
-        : `${localName} 給 ${peerName} 的協作交接：${aiText}\n\n請你現在接續協作。若 Chalkboard 已有棋盤、格線、座標或共同定義，不要重畫或改定義；請沿用既有定義，使用 clear:false，只更新你的下一步、棋步或協調補充。`;
+        ? `Teammate handoff from ${localName}: ${text}\n\nPlease continue the collaboration now. If the Chalkboard already has a board/grid/coordinates, do not redraw or redefine it. Preserve the existing shared definition, use clear:false, and only update your move/status or a coordinated supplement.`
+        : `${localName} 給 ${peerName} 的協作交接：${text}\n\n請你現在接續協作。若 Chalkboard 已有棋盤、格線、座標或共同定義，不要重畫或改定義；請沿用既有定義，使用 clear:false，只更新你的下一步、棋步或協調補充。`;
 }
 
 function parseStructuredSuggestions(reply = '', locale = 'zh-TW', fallbackSuggestions = []) {
@@ -3125,13 +3146,21 @@ app.get('/api/remote/profile', (req, res) => {
 
 app.post('/api/remote/profile', (req, res) => {
     const current = getRemoteProfile();
+    const body = req.body && typeof req.body === 'object' ? req.body : {};
+    for (const field of Object.keys(REMOTE_PROFILE_LIMITS)) {
+        if (body[field] !== undefined && typeof body[field] !== 'string') {
+            return res.status(400).json({
+                success: false,
+                error: `Invalid remote profile field "${field}": expected a string.`,
+            });
+        }
+    }
     const nextProfile = saveRemoteProfile({
-        ...current,
-        machineName: String(req.body?.machineName || current.machineName).trim() || current.machineName,
-        userName: String(req.body?.userName || current.userName).trim() || current.userName,
-        agentName: String(req.body?.agentName || current.agentName).trim() || current.agentName,
-        ip: String(req.body?.ip || current.ip).trim() || current.ip,
-        locale: String(req.body?.locale || current.locale || 'zh-TW'),
+        machineName: normalizeBoundedRemoteString(body.machineName, REMOTE_PROFILE_LIMITS.machineName) || current.machineName,
+        userName: normalizeBoundedRemoteString(body.userName, REMOTE_PROFILE_LIMITS.userName) || current.userName,
+        agentName: normalizeBoundedRemoteString(body.agentName, REMOTE_PROFILE_LIMITS.agentName) || current.agentName,
+        ip: normalizeBoundedRemoteString(body.ip, REMOTE_PROFILE_LIMITS.ip) || current.ip,
+        locale: normalizeBoundedRemoteString(body.locale, REMOTE_PROFILE_LIMITS.locale) || current.locale || 'zh-TW',
     });
     touchRemoteState();
     res.json({ success: true, profile: nextProfile });

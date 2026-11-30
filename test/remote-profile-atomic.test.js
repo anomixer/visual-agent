@@ -35,8 +35,8 @@ function request(port, method, route, { token, body } = {}) {
     });
 }
 
-async function startHarness(t) {
-    const harness = createChatHarness();
+async function startHarness(t, options = {}) {
+    const harness = createChatHarness(options);
     const server = harness.app.listen(0, '127.0.0.1');
     t.after(async () => {
         try {
@@ -124,6 +124,86 @@ test('a failure at the rename step keeps the original profile intact', async (t)
 
     assert.equal(harness.getFiles()[profileFile], original, 'a failed rename must not touch the original profile');
     assert.deepEqual(tempFiles(harness, profileFile), [], 'the fully written temp file must be cleaned up');
+});
+
+test('malformed profile fields are rejected without changing the saved identity', async (t) => {
+    const { harness, port, token } = await startHarness(t);
+    const first = await request(port, 'POST', '/api/remote/profile', {
+        token,
+        body: { userName: 'Original User' },
+    });
+    assert.equal(first.body.success, true);
+    const profileFile = profileFilePath(harness);
+    const original = harness.getFiles()[profileFile];
+    const bad = { toString: 1, valueOf: 2 };
+
+    for (const field of ['machineName', 'userName', 'agentName', 'ip', 'locale']) {
+        const failed = await request(port, 'POST', '/api/remote/profile', {
+            token,
+            body: { [field]: bad },
+        });
+        assert.equal(failed.status, 400, `${field} must be rejected as malformed input`);
+        assert.equal(failed.body.success, false);
+        assert.match(String(failed.body.error), new RegExp(field));
+        assert.equal(harness.getFiles()[profileFile], original);
+    }
+
+    const current = await request(port, 'GET', '/api/remote/profile', { token });
+    assert.equal(current.body.profile.userName, 'Original User');
+});
+
+test('a malformed persisted field falls back without discarding valid identity fields', async (t) => {
+    const bad = { toString: 1, valueOf: 2 };
+    const { port, token } = await startHarness(t, {
+        seedFiles: {
+            'appdata/visual-agent/remote-profile.json': JSON.stringify({
+                machineName: 'Saved PC',
+                userName: 'Saved User',
+                agentName: 'Saved Agent',
+                ip: bad,
+                locale: 'en-US',
+                unknownMetadata: { retain: false },
+            }),
+        },
+    });
+
+    const current = await request(port, 'GET', '/api/remote/profile', { token });
+    assert.equal(current.status, 200);
+    assert.equal(current.body.success, true);
+    assert.equal(current.body.profile.machineName, 'Saved PC');
+    assert.equal(current.body.profile.userName, 'Saved User');
+    assert.equal(current.body.profile.agentName, 'Saved Agent');
+    assert.equal(current.body.profile.locale, 'en-US');
+    assert.equal(current.body.profile.ip, '127.0.0.1');
+    assert.equal(Object.hasOwn(current.body.profile, 'unknownMetadata'), false);
+});
+
+test('oversized profile values are bounded before persistence', async (t) => {
+    const { harness, port, token } = await startHarness(t);
+    const saved = await request(port, 'POST', '/api/remote/profile', {
+        token,
+        body: {
+            machineName: ` ${'m\n'.repeat(300)} `,
+            userName: 'u'.repeat(5000),
+            agentName: 'a'.repeat(5000),
+            locale: 'en-US',
+            unknownMetadata: { retain: false },
+        },
+    });
+    assert.equal(saved.status, 200);
+    assert.equal(saved.body.success, true);
+    const profile = saved.body.profile;
+    // route + save + load all normalize; the bounded value must converge to the same string.
+    assert.equal(profile.machineName, `${'m '.repeat(127)}m`);
+    assert.ok(profile.machineName.length <= 256);
+    assert.ok(profile.userName.length <= 256);
+    assert.ok(profile.agentName.length <= 256);
+    assert.ok(!/[\u0000-\u001f\u007f]/.test(profile.machineName));
+    assert.equal(Object.hasOwn(profile, 'unknownMetadata'), false);
+
+    const persisted = JSON.parse(harness.getFiles()[profileFilePath(harness)]);
+    assert.deepEqual(persisted, profile);
+    assert.ok(Buffer.byteLength(JSON.stringify(persisted)) < 8 * 1024);
 });
 
 test('saving recovers as soon as the disk is writable again', async (t) => {
