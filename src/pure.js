@@ -427,6 +427,40 @@ function validateImportedTasks(tasks) {
     return { tasks };
 }
 
+// tasks.json 可能被手動編輯、舊版程式或別台機器寫入；loadTasks() 原本原樣信任內容，
+// 單一 null 或缺少 id/title 的元素就會讓 /api/todo 與 /api/chat 的任務上下文永久 500。
+// 啟動時只保留可用的任務物件（重複 id 留第一筆），其餘丟棄並回報，讓損壞檔案能自我修復。
+function sanitizeLoadedTasks(tasks) {
+    if (!Array.isArray(tasks)) {
+        return { tasks: [], dropped: 0, invalidSource: tasks !== undefined && tasks !== null };
+    }
+    const seen = new Set();
+    const kept = [];
+    let dropped = 0;
+    for (const task of tasks) {
+        if (!task || typeof task !== 'object' || Array.isArray(task)) {
+            dropped += 1;
+            continue;
+        }
+        if (typeof task.id !== 'string' || !task.id.trim()) {
+            dropped += 1;
+            continue;
+        }
+        if (typeof task.title !== 'string' || !task.title.trim()) {
+            dropped += 1;
+            continue;
+        }
+        const key = task.id.trim();
+        if (seen.has(key)) {
+            dropped += 1;
+            continue;
+        }
+        seen.add(key);
+        kept.push(task);
+    }
+    return { tasks: kept, dropped, invalidSource: false };
+}
+
 // 全域 log 只保留最近 500 筆；序號單調遞增，客戶端游標才不會因丟棄最舊項目而錯位。
 const LOG_BUFFER_LIMIT = 500;
 
@@ -545,6 +579,7 @@ module.exports = {
     escapePowerShellSingleQuoted,
     buildTaskExportPayload,
     reconcileInterruptedTasks,
+    sanitizeLoadedTasks,
     validateImportedTasks,
     parseSkillFrontmatter,
     appendLogWithSeq,

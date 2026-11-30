@@ -53,7 +53,7 @@ const {
     buildNvidiaSnapshotLines,
     formatExtractedSourcesSummary,
     escapePowerShellSingleQuoted, buildTaskExportPayload, selectLogsForClient,
-    appendLogWithSeq, reconcileInterruptedTasks, validateImportedTasks,
+    appendLogWithSeq, reconcileInterruptedTasks, sanitizeLoadedTasks, validateImportedTasks,
     parseSkillFrontmatter,
 } = require('./pure');
 // 原生 Windows 檔案對話框（自本檔抽出，見 src/native-dialogs.js）。
@@ -3577,15 +3577,25 @@ async function getRecommendList() {
 
 // Load saved tasks on startup
 function loadTasks() {
+    let loaded;
     try {
         if (fs.existsSync(TASKS_FILE)) {
             const data = JSON.parse(fs.readFileSync(TASKS_FILE, 'utf-8'));
-            todoList = data.todoList || [];
+            loaded = data.todoList;
         }
-
-
     } catch {
-        todoList = [];
+        loaded = undefined;
+    }
+
+    // 手動編輯、舊版程式或別台機器都可能留下不良元素；保留可用任務，避免每次輪詢與聊天都 500。
+    const sanitized = sanitizeLoadedTasks(loaded);
+    todoList = sanitized.tasks;
+    if (sanitized.invalidSource || sanitized.dropped > 0) {
+        const detail = sanitized.invalidSource
+            ? 'tasks.json did not contain a task list; the in-memory list was reset to empty.'
+            : `Ignored ${sanitized.dropped} unusable task entr${sanitized.dropped === 1 ? 'y' : 'ies'} from tasks.json on startup.`;
+        console.warn(`[Tasks] ${detail}`);
+        fileLog(`[Tasks] ${detail}`);
     }
 
     const recovery = recoverTaskStateFromRunLog();
@@ -3596,6 +3606,12 @@ function loadTasks() {
             clearRunLog();
         } catch (err) {
             reportTaskPersistenceFailure('Failed to persist recovered task state', err);
+        }
+    } else if (sanitized.invalidSource || sanitized.dropped > 0) {
+        try {
+            saveTasks();
+        } catch (err) {
+            reportTaskPersistenceFailure('Failed to persist the sanitized task list', err);
         }
     }
     if (recovery.interrupted) {

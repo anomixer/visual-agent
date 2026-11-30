@@ -5,6 +5,39 @@
 
 ---
 
+## 2026.11.30 — 第七十四階段：啟動時淨化 `tasks.json`，壞元素不再讓清單、執行與聊天永久 500
+
+> 接續同日第七十三階段；本輪以真實 `src/server.js`、真實 `src/pure.js` 與真實 Express HTTP harness，修正 `loadTasks()` 原樣信任持久化內容，導致單一 `null`、缺欄位或重複 `id` 的元素讓 `/api/todo`、任務詳情、執行、刪除與每一輪 `/api/chat` 永久失敗的缺陷。版本維持 `2026.8.7`。
+
+### 症狀與重現
+- `loadTasks()` 原本直接採用 `data.todoList || []`，不驗證元素本身。`tasks.json` 被手動編輯、舊版程式或其他機器寫壞時，`[null, 'oops', 42, []]` 會原樣進入記憶體。
+- `publicTodoList()` 以 `({ logs, ...task })` 解構，`null` 一項就拋 `Cannot destructure property 'logs' of 'object null'`；`GET /api/todo` 因此每次輪詢都變成 500 HTML，前端 `api()` 的 `res.json()` 解析失敗後默默吞掉，工作清單永久停擺。
+- 同一份清單也讓 `/api/task/:taskId/status`、`/api/execute`、`DELETE /api/todo/:id`、AI 關鍵字 fallback 與 `/api/chat` 的任務上下文（`src/server.js:4268` 的 `taskContext`）在 `find()`／`filter()`／字串內插時拋錯。`null`、字串或陣列元素永遠無法被 UI 執行或刪除，重啟也無法復原。
+- 缺少 `id` 或 `title` 的字串元素可通過原本的 `|| []`，重複 `id` 則讓 `filter()` 一次刪除兩筆任務、`find()` 只定位第一筆；非陣列 `todoList`（物件、字串）在記憶體被降成空陣列，但磁碟從未修復，下一次啟動又回到壞狀態。
+- 新增的 5 項回歸在修正前重現：第 1 與第 5 項回 `{"success":false,"error":"Cannot destructure property 'logs' of 'object null' as it is null."}`（500 ≠ 200）；第 2 項把 `{ id: 'not-an-array' }` 原樣寫回磁碟。
+
+### 修正
+- `src/pure.js`：新增 `sanitizeLoadedTasks(tasks)`，只保留「非 null、非陣列物件、`id` 為非空字串、`title` 為非空字串」的元素；重複 `id` 只保留第一筆。回傳 `{ tasks, dropped, invalidSource }`，非陣列來源標記 `invalidSource`（`undefined`／`null` 不算損壞），不修改傳入陣列。
+- `src/server.js`：`loadTasks()` 改為先 `sanitizeLoadedTasks(data.todoList)`，淨化後的清單才交給復原流程、reconcile、端點與聊天上下文；有丟棄或非陣列來源時以 `console.warn` + `fileLog` 記錄。
+- 落地規則：非陣列來源或有效丟棄，都在 `recoverTaskStateFromRunLog()` 回報 `ready: true` 之後才 `saveTasks()`；既有「復原結果先落地」分支與 sidecar 清除順序維持不變。
+- 與第七十階段不變式相容：sidecar 不可讀時 `recovery.ready === false`，`loadTasks()` 在落地前返回——記憶體仍使用淨化後清單，但不得 reconcile、`saveTasks()` 或 `clearRunLog()`，磁碟位元組保持原樣。
+- 健康檔案與缺少 `todoList` 鍵的檔案維持不重寫；JSON 解析失敗沿用原本「視為空清單、不修復、不寫檔」的行為，不把解析錯誤誤判成可修復損壞。
+- 淨化結果的落地失敗只寫 `reportTaskPersistenceFailure()`，不阻止 server 建立；未變更匯入邊界驗證、`reconcileInterruptedTasks()` 或 `publicTodoList()` 的回應格式。
+
+### 測試與驗收
+- 新增 `test/task-load-sanitize.test.js`（5 項，真實 HTTP + 真實 server harness）：混合 `null`、字串、數字、陣列、合法任務、重複 id、缺 title、空白 id 的清單只保留合法且不重複的任務，詳情仍回完整 logs、`/api/chat` 正常、磁碟已落地修復；非陣列 `todoList` 重置為空並落地；缺少 `todoList` 鍵回空清單且磁碟位元組不變；健康任務檔啟動後逐位元組不變；sidecar 不可讀時記憶體仍丟棄壞元素、保留 running 任務與磁碟 seed 位元組（第七十階段行為）。
+- 加入回歸而尚未修正時重現 pre-fix 500 與非陣列原樣落地；修正後 **5／5** 全綠。既有 `task-restart`（3 項）、`task-run-log`（22 項）與 `todo-import`（23 項）等相關批次維持全綠。
+- 6 個突變探針全數被攔下（皆在 `finally` 還原並以 SHA256 確認）：移除 `sanitizeLoadedTasks()` 呼叫、淨化後不落地修復、移除 `title` 守門、把 `undefined` 誤判為 `invalidSource`、把落地移到 sidecar guard 之前、移除重複 `id` 守門。
+- `npm test`：28 個 JS 語法、**78 支測試檔**、合計 **480 項**與 server smoke（`meta/diagnostics`、local token 與跨來源拒絕）全綠。
+- `src/server.js` SHA256 `350c6a65e81a3287f3282afe3345162921209dee1219cda3c9c7c55148753455`；`src/pure.js` `c8adc75dd340b8283380dbda653ff58c6e9c055c2402e985f35bc70d3f822a20`；`test/task-load-sanitize.test.js` `2d24a63aa1717acac2466b03f168850d4743574a0190a6f6f37279a59333d408`。
+
+### 尚未完成
+- 本輪只淨化任務的外層結構；單一任務的 `logs` 仍可能在 `tasks.json` 內是 `null` 條目或非陣列，詳情視窗依第二十九／四十七階段維持渲染容錯，未在啟動時改寫既有執行記錄。
+- JSON 解析失敗仍視為「無任務」且不修復檔案，避免在無法確認內容時覆寫可能可救援的位元組；需要使用者手動處理。
+- 未讀寫使用者真實 APPDATA；`task.logs` 保留政策未觸及，仍待使用者決定。UAC 提權 process-tree、雙機 Chalkboard、Vision 與乾淨 Windows EXE 仍須實機驗收。
+
+---
+
 ## 2026.11.30 — 第七十三階段：聊天請求 metadata 與歷史先正規化並有界，Anthropic 不再繞過正規化
 
 > 接續同日第七十二階段；本輪以真實 `src/server.js`、真實 `src/llm.js`、真實 `src/llm/protocol.js` 與真實 HTTP harness，修正 `/api/chat` 在主 try 之外對請求 metadata 做 `String()` coercion、客戶端歷史未經驗證就進入意圖推論與儲存、per-session 歷史與 Map 無上限，以及 Anthropic 傳輸層未走 `normalizeHistoryMessages()` 的缺口。版本維持 `2026.8.7`。
