@@ -5,6 +5,37 @@
 
 ---
 
+## 2026.11.30 — 第七十五階段：單一壞 SOP 檔不再讓整個 SOP 目錄載入失敗
+
+> 接續同日第七十四階段；本輪以真實 `src/sop-parser.js` 搭配真實暫存檔案系統，修正 `loadAllSOPs()` 逐檔 `map()` 解析時，一個不可讀的 `SOP.md` 拋錯就讓整個目錄載入失敗，連帶波及 `/api/sops`、`/api/recommend`、`POST /api/todo`、`/api/chat`、`/api/diagnostics` 與 CLI 的缺陷。版本維持 `2026.8.7`。
+
+### 症狀與重現
+- `loadAllSOPs()` 先用 `fs.existsSync(sopFile)` 篩出 `sops/<slug>/SOP.md`；只要路徑存在就收進 `sopFiles`，再用 `sopFiles.map((f) => parseSOPFile(f))` 逐一解析，整段沒有任何逐檔隔離。
+- 當 `<slug>/SOP.md` 實際上是「同名目錄」時，`existsSync` 為真但 `readFileSync` 拋 `EISDIR`；檔案被鎖定或權限不足時拋 `EACCES`／`EPERM`。任一個例外都會從 `loadAllSOPs()` 逸出，讓整份目錄回傳失敗。
+- 正式 callers 全部委派此 loader：`src/server.js:4176`（位於 `/api/chat` 主 try 之外）、`/api/sops`、`/api/recommend`、`POST /api/todo`、`/api/diagnostics` 與 `src/index.js` CLI。因此一個壞檔就讓推薦清單、SOP 清單、建立任務、聊天與 CLI 全部失效。
+- 以真實暫存目錄重現：目錄下放一支健康的 `good` 與一支把 `SOP.md` 換成目錄的 `bad`，修正前 `loadAllSOPs()` 直接拋 `EISDIR: illegal operation on a directory, read`，`at C:\dev\visual-agent\src\sop-parser.js:252`（`map(parseSOPFile)` 呼叫），健康的 `good` 也一起拿不到。
+
+### 修正
+- `src/sop-parser.js`：`loadAllSOPs()` 把 `sopFiles.map(parseSOPFile)` 改為逐檔 `try/catch` 迴圈；單一檔案解析失敗時 `console.warn([SOP] Skipped unreadable SOP file: <path> (<reason>))` 並跳過，健康 SOP 仍正常載入。後續去重與排序邏輯不變。
+- 保留缺少整個 SOP 目錄時 `throw new Error(\`SOPs directory not found: ${resolvedDir}\`)` 的既有行為（`syncBundledAssets()` 會在啟動時重建，屬刻意的硬失敗，不視為可跳過的單檔問題）。
+- 因所有正式 caller 都委派此 loader，修在 loader 即一次修好推薦、SOP 清單、建立任務、聊天與診斷的整個影響面；未改動任何 caller、回應格式或去重規則。
+- 健康目錄行為不變：以真實內建 `sops/` 目錄載入，修正前後同為 16 支 SOP、0 筆警告。
+
+### 測試與驗收
+- 新增 `test/sop-loader-resilience.test.js`（4 項，真實 `src/sop-parser.js` + `os.tmpdir()` 暫存目錄，不碰使用者真實 AppData、不執行 PowerShell）：全部健康時正常載入、空目錄回空陣列、`SOP.md` 被換成目錄時跳過壞檔但保留健康檔並恰好一筆警告且點名該檔、缺少整個目錄仍拋 `SOPs directory not found`。
+- 加入回歸而尚未修正時聚焦為 **3 pass / 1 fail**，明確重現 `EISDIR ... at src/sop-parser.js:252`；修正後 **4／4** 全綠。
+- 3 個突變探針全數被攔下（皆在 `finally` 還原並以 SHA256 確認生產位元組復原）：把逐檔迴圈還原為 `map()`（1 fail）、把 `catch` 改成靜默空區塊使警告數為 0（1 fail）、把缺少目錄的 `throw` 改成 `return []`（1 fail）。
+- 真實內建 `sops/` 目錄載入後仍為 16 支、0 警告，確認修正對健康檔案為行為不變。
+- `npm test`：28 個 JS 語法、**79 支測試檔**、合計 **484 項**與 server smoke（`meta/diagnostics`、local token 與跨來源拒絕）全綠。
+- `src/sop-parser.js` SHA256 `4261d147d29c55ea18f9fcfad09730e215f89c6c5bfafd9366ecfbf1f74c34f9`；`test/sop-loader-resilience.test.js` `4286e79fb88a1d0df4cee3620c909ea813fec9cbedc0c2f6d5c1d80bf763e461`。
+
+### 尚未完成
+- 本輪只隔離「單一 SOP 檔不可讀」；若整個 `sops/<slug>` 目錄無法列舉或頂層目錄本身不可讀，仍可能在更早的 `readdirSync` 階段失敗，未逐層包裹。
+- 壞 SOP 被跳過時只有 `console.warn` + `debug.log` 之外的既有輸出，未在 `/api/diagnostics` 彙整「被跳過的 SOP」清單；運維仍須看啟動 log。
+- 未做 UAC 提權 process-tree、雙機 Chalkboard、Vision 或乾淨 Windows EXE 實機驗收；本輪未執行 PowerShell、外掛、安裝或提權，也未讀寫使用者真實 APPDATA。
+
+---
+
 ## 2026.11.30 — 第七十四階段：啟動時淨化 `tasks.json`，壞元素不再讓清單、執行與聊天永久 500
 
 > 接續同日第七十三階段；本輪以真實 `src/server.js`、真實 `src/pure.js` 與真實 Express HTTP harness，修正 `loadTasks()` 原樣信任持久化內容，導致單一 `null`、缺欄位或重複 `id` 的元素讓 `/api/todo`、任務詳情、執行、刪除與每一輪 `/api/chat` 永久失敗的缺陷。版本維持 `2026.8.7`。

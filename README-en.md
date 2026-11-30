@@ -453,6 +453,9 @@ That means `%APPDATA%\visual-agent\config.json` could not be written: the disk i
 
 The config file is written to a temporary file and then swapped into place. If a save is interrupted halfway (the process is killed, the disk fills up, the power goes out), the existing `config.json` is never truncated or corrupted — your previous settings and API key stay intact, and you can simply save again once the cause is cleared. If a force-killed process leaves `config.json.<pid>.tmp`, the next startup removes only files with an exact matching name whose PID no longer exists; `tasks.json` and `remote-profile.json` follow the same rule. Temp files belonging to a live PID, files whose status cannot be determined, and other `.tmp` names are preserved so another process's active work is never deleted, and none of them block the next save.
 
+**Q: The SOP list, recommendation list, or AI chat fails wholesale / shows no SOPs at all?**
+The SOP catalog is parsed file by file from `sops/<slug>/SOP.md`. If a `SOP.md` is actually a directory, locked, or unreadable due to permissions, startup logs a `[SOP] Skipped unreadable SOP file` warning and skips only that file, so the remaining healthy SOPs still list and run and recommendations, task creation and chat keep working. Check the file named in the log for a same-named directory or bad permissions and fix it; a completely missing SOP directory still fails loudly instead of degrading to an empty list.
+
 **Q: How do I report an issue?**
 Open “Help → Diagnostics” in the title bar, copy the diagnostic summary, and include it together with the steps you took and the tail of the debug log.
 

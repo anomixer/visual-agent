@@ -249,7 +249,16 @@ function loadAllSOPs(sopsDir) {
         // Flat .md files at root are no longer loaded (new format only)
     }
 
-    const parsed = sopFiles.map((f) => parseSOPFile(f));
+    const parsed = [];
+    for (const sopFile of sopFiles) {
+        // A single unreadable SOP.md (directory in its place, locked, EACCES) must not
+        // take down the whole catalog: skip and warn so healthy SOPs still load.
+        try {
+            parsed.push(parseSOPFile(sopFile));
+        } catch (e) {
+            console.warn(`[SOP] Skipped unreadable SOP file: ${sopFile} (${e.message})`);
+        }
+    }
     const deduped = new Map();
 
     const scoreFile = (sop) => {
