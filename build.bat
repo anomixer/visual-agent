@@ -235,32 +235,19 @@ echo  Subsequent builds are much faster.
 echo  =====================================================
 echo.
 
-call npm exec -- tauri build
+set "TAURI_LOG=%TEMP%\visual-agent-tauri-build.log"
+if exist "%TAURI_LOG%" del "%TAURI_LOG%" >nul 2>&1
+echo  [INFO] Full build log: %TAURI_LOG%
+rem Stream the build output to the console while capturing it; keep the real exit code.
+powershell -NoProfile -ExecutionPolicy Bypass -Command "cmd /d /s /c 'npm exec -- tauri build 2>&1' | Tee-Object -FilePath '%TAURI_LOG%'; exit $LASTEXITCODE"
 if errorlevel 1 (
     echo.
     echo  =====================================================
     echo  [ERROR] Tauri build failed!
     echo  =====================================================
     echo.
-    echo  Common causes and fixes:
+    node "%~dp0scripts\tauri-build-diagnostics.js" "%TAURI_LOG%" "!RUST_TARGET!"
     echo.
-    echo  1. Missing C++ Build Tools:
-    echo     winget install Microsoft.VisualStudio.2022.BuildTools
-    echo     - workload: Desktop development with C++
-    echo.
-    echo  2. Missing WebView2 Runtime:
-    echo     winget install Microsoft.EdgeWebView2Runtime
-    echo.
-    echo  3. Missing icon files:
-    echo     Check: src-tauri\icons\ - need .ico, .png, .icns
-    echo     Run: npm exec -- tauri icon public\icons\icon.png
-    echo.
-    echo  4. Sidecar rename issue:
-    echo     Ensure binary name matches: server-!RUST_TARGET!.exe
-    echo     in src-tauri\tauri.conf.json ^> bundle.externalBin
-    echo.
-    echo  Full logs are above. Check Cargo errors carefully.
-    echo  =====================================================
     pause & exit /b 1
 )
 

@@ -48,6 +48,7 @@ It becomes: create a task -> show a suggested action button -> you confirm -> el
 | AI chat | Supports Ollama, local OpenAI-compatible API, and cloud providers |
 | Provider settings | Configure Provider, Base URL, API Key, OAuth 2.0, and model name |
 | Safe interaction | Uses consent-before-action; suggest first, execute only after user confirmation |
+| Local CLI delegation | Use `!cli` to hand explicit work to an already signed-in claude or codex, then report the output summary and git diff |
 | Work log | Shows SOP execution output in real time; progress messages update in place |
 | Experience base | Automatically accumulates task experience summaries; supports search, SOP filtering, and veteran notes; an open experience detail window refreshes immediately when the UI language changes. Both read paths — the list and the chat-context injection — are isolated file by file: if an `exp-YYYYMMDD.md` is actually a directory, locked, or unreadable due to permissions, only that file is skipped with a warning, the rest still show, repeated polls never fail as a whole, and a chat turn never loses all experience advice; when every file is unreadable the list shows empty instead of an error |
 | Chalkboard | The center board supports chalk drawing, local erasing, shapes, image placement, text boxes, and PNG export. AI drafts reject late responses: Stop, Clear, page changes, or direct edits prevent older drafts from overwriting newer canvas content, and an old draft cannot be applied to a switched or disconnected remote session's board. Remote image revisions, loading state, and deduplication are scoped per session; deleting a session releases its tracking data, unapplied image, and retry timer, while a disconnected session that remains in state still blocks replays |
@@ -186,6 +187,35 @@ The system can automatically detect whether Ollama exists. If it is missing, it 
 - When the page is unchanged, `/api/browser/session/snapshot?since=<snapshotHash>` returns only `unchanged: true` and the hash instead of re-sending a multi-MB base64 image. The server still captures on every poll, so the capture cost on very tall pages is not reduced.
 - Pressing Stop during Browser startup invalidates the pending launch / context / page creation and closes resources created late. A new start during cleanup waits for Stop and creates a separate session, so the old browser is not leaked and the replacement is not closed by the older Stop.
 
+### Delegating to a local coding CLI (`!cli`)
+
+Visual Agent is not a coding agent and embeds no model. It can hand explicit work to a coding CLI you have already installed and signed in to, run it inside an authorized folder, then report the output summary and the `git status` diff back to you. This path never calls the LLM and never loads SOPs; it is a deterministic front door in `/api/chat`: the command is always parsed directly and cannot be rewritten by the model.
+
+Only `claude` (Claude Code) and `codex` (Codex CLI) can be delegated to. `gemini`, `qwen`, and `copilot` are detected and listed only, with reasons: their prompts must be passed as argv through npm `.cmd` shims, which cannot be quoted safely; `opencode`'s edit behavior depends on its own `opencode.jsonc`, which is outside this project's authorized scope.
+
+Type these directly in the chat panel:
+
+| Command | Effect |
+| --- | --- |
+| `!cli` / `!cli status` | Show detection results, the configured workspace and agent |
+| `!cli set workspace <absolute path>` | Set the authorized workspace (must be an existing absolute folder) |
+| `!cli set agent claude\|codex` | Choose the CLI to delegate to; auto-selected when only one is detected |
+| `!cli run <prompt>` | Delegate in read-only mode |
+| `!cli edit <prompt>` | Allow that CLI to modify the workspace; only opened when you type it yourself |
+| `!cli <prompt>` | Same as read-only delegation |
+
+Safety boundaries:
+
+- The workspace must be an existing absolute folder; UNC paths, drive roots, and anything under `SystemRoot`, `Program Files`, `Program Files (x86)`, `ProgramData`, `APPDATA`, or `LOCALAPPDATA` is rejected. The protected list is checked before the existence check, and the reason is reported back.
+- The prompt is always passed via stdin (`claude -p --output-format json`, `codex exec - --json --sandbox read-only|workspace-write`). argv contains static arguments only; Windows `.cmd` / `.bat` shims are launched via `cmd.exe /d /s /c "<path>" <static args>`, so your text never enters cmd.exe.
+- No permission-bypass flags are offered (`--dangerously-bypass-approvals-and-sandbox`, `--yolo`, `--auto`, `--allow-all`, etc.). Edit mode is only enabled on explicit request.
+- Each call is capped at 15 minutes; a timeout, or Stop in chat, ends the whole process tree with `taskkill /PID <pid> /T /F`. stdout is capped at 256 KiB, stderr at 64 KiB, and the chat reply is truncated to 4000 characters.
+- After the run it executes `git status --porcelain` and reports only the change lines that are new relative to the run start; when the folder is not a git repo it is marked as unchecked.
+- Settings live in `%APPDATA%\visual-agent\coding-delegate.json`, default off, written atomically via temp + rename; `GET /api/coding/agents` returns the detection results for the 6 CLIs plus the current settings.
+- The model can also propose `[ACTION:DELEGATE_CODE ...]`, but like every other system-changing action it must be confirmed by you before it runs; `!cli` remains the primary deterministic entry point.
+
+Known limitations: workspace validation does not use `realpathSync`, so symlinks / junctions can still bypass the protected list; there is no workspace picker or in-app help yet, so it can only be set with `!cli set workspace`; delegation has not been validated end to end against a real CLI.
+
 ---
 
 ## Package as EXE
@@ -202,7 +232,7 @@ This script installs the required environment and builds the Tauri desktop app. 
 src-tauri\target\release\bundle\nsis\
 ```
 
-- The Tauri bundle version matches `package.json`, with an incremental CSP that remains compatible with the existing inline resources.
+- The Tauri bundle version uses the calendar year's last two digits (2026 → `26.8.7`, 2027 → `27.x`) so WiX / MSI accepts it (`major ≤ 255`); `package.json` keeps the full `2026.8.7`, the in-app version comes from `/api/meta` (sourced from `package.json`), and `src-tauri/Cargo.toml` stays `0.1.0`. Artifacts are `Visual Agent_26.8.7_x64_en-US.msi` and `Visual Agent_26.8.7_x64-setup.exe`. This goes with an incremental CSP that remains compatible with the existing inline resources.
 - The Node sidecar's `pkg.assets` includes SOPs, Skills, Plugins, and public files; Chromium is still excluded from the installer.
 - After changing release settings, rebuild and validate on clean Windows. `npm test` alone does not prove that the EXE works.
 

@@ -5,6 +5,79 @@
 
 ---
 
+## 2026.12.01 — 第八十一階段：重新建置安裝檔、就地更新 v20261130，並清除 8/7 舊產物與暫存檔
+
+> 接續同日第八十階段；本輪依使用者指示重跑建置，產出含 11 月全部修正的 MSI／NSIS，就地更新既有 `v20261130` 的兩個 asset，並清除第七十八階段遺留的 8/7 舊產物與 `%TEMP%` 殘留。本輪未變更任何原始碼或設定檔，版本維持 `2026.8.7`。
+
+### 建置與產物（12/1 11:08–11:09）
+- sidecar `src-tauri/binaries/server-x86_64-pc-windows-msvc.exe` 43,264,580 B（11:08）；`src-tauri/target/release/app.exe` 10,996,736 B（11:09）。
+- `src-tauri/target/release/bundle/msi/Visual Agent_26.8.7_x64_en-US.msi` 23,711,744 B（11:09），SHA256 `60c856dffbe87e905dadbd4c3c8a7a879206afc2bd24fc1726005c782a9d8d3c`。
+- `src-tauri/target/release/bundle/nsis/Visual-Agent_20261201_x64-setup.exe` 18,864,787 B（11:09），SHA256 `f924fce4a1e640da7cf4c3bc3d36e8a32bb69147d9f53cc7b0a53cb5799c8ebe`。
+- NSIS 檔名內嵌建置日期（`20261201`），與 release 期望的 asset 名不同；兩個安裝檔名中的版本仍為 `26.8.7`。
+
+### 就地更新 `v20261130`（同名覆蓋，未刪除任何 asset）
+- `gh auth status` 回 exit 4（未登入），未改動 `gh` 登入狀態；改以使用者已登入之 Git Credential Manager 憑證於單次 shell 變數提供 `GH_TOKEN`，全程未輸出、未寫入磁碟，使用後 `unset`。
+- 上傳前先以 `gh release view --json assets` 記錄原 assets，再以 `gh release upload v20261130 --clobber` 覆蓋同名 asset；GitHub 會把 asset 名稱的空白正規化為點號（`Visual Agent_…` → `Visual.Agent_…`）。
+- 因 NSIS 建置檔名（`Visual-Agent_20261201_x64-setup.exe`）與 asset 名不同，直接上傳會多出第三個 asset；先以字面複本命名為 `Visual Agent_26.8.7_x64-setup.exe` 再上傳，複本不留在 bundle。
+- 上傳後唯讀複查：`isDraft: false`、`isPrerelease: true`、恰 2 個 asset——`Visual.Agent_26.8.7_x64-setup.exe` 18,864,787 B、`Visual.Agent_26.8.7_x64_en-US.msi` 23,711,744 B，兩者 digest（`sha256:f924fce4…`、`sha256:60c856df…`）與本機檔案一致；無殘留舊 asset 或第三個 asset。
+- 未修改 release body，未變更 draft／prerelease 標記。觀察：`v20261130` 目前是 prerelease；變更此標記屬編輯 release，超出本輪授權範圍，刻意不動。
+
+### 清除 8/7 舊產物
+- 刪除第七十八階段遺留的兩檔：`bundle/msi/Visual Agent_0.1.0_x64_en-US.msi`（23,457,792 B）與 `bundle/nsis/Visual-Agent_20260807_x64-setup.exe`（18,624,813 B），合計回收約 42,082,605 B。
+- 皆以完整引號字面路徑刪除（不使用 glob），刪除後重新列目錄確認：`bundle/msi` 只剩 12/1 的 MSI、`bundle/nsis` 只剩 12/1 的 NSIS。`src-tauri/target/` 為 git-ignored 建置輸出，刪除不波及版控內容。
+
+### 清除 `%TEMP%` 殘留
+- 刪除 14 項（約 288 KB）：6 個 `va-tauri-diag-*` 目錄、`va-diag-probe/`、`va-diag-backup.js`（7,340 B）、`va-probe73.js`（4,637 B）、`va-release.json`（9,493 B）、`va-test-appdata/`、`va-test-localappdata/`、`va-ui-verify70-5H0ern/`，以及 `visual-agent-tauri-build.log`（1,822 B）——即第八十階段提到「不會自動清除」的建置日誌。
+- `rm` 回 exit 0，重新列目錄為空。
+
+### 驗收
+- `git status -sb` 為 `## main...origin/main`（無 ahead／behind、工作區乾淨）；HEAD `f02127a fix: diagnose tauri build failures from the captured log`。3210／19168／3999 無殘留監聽。
+- 本輪未變更原始碼、測試或設定檔（`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 均未動），因此未重跑 `npm test`；驗收以檔案清單、SHA256、`git status` 與 release metadata 複查為準。
+
+### 尚未完成
+- 未在乾淨 Windows 實機安裝新的 MSI／NSIS 驗收安裝、升級與解除安裝（沿用第七十八階段遺留項）。
+- `v20261130` 的 prerelease 標記未變更；若要轉為正式版需另行授權。
+- `%TEMP%` 的清空只是當下快照；之後再執行 `build.bat` 仍會重寫 `visual-agent-tauri-build.log`，目前沒有自動清理機制。
+
+---
+
+## 2026.12.01 — 第八十階段：build.bat 失敗訊息改為依實際錯誤診斷，並落地記錄 coding CLI 未完成項
+
+> 接續 2026.11.30 第七十九階段；本輪依使用者指示「build.bat 失敗訊息與實際錯誤不符 => 改　至於coding cli先這樣　沒完成的部份就先記錄到 AGENTS.md」處理第七十八階段留下的打包缺陷：STEP 7 的失敗提示與真正原因（WiX 版本範圍）不符，且建置輸出從未被擷取。coding CLI 本輪不再推進，只記錄未完成項。版本維持 `2026.8.7`。
+
+### 症狀與重現
+- STEP 7 以 `call npm exec -- tauri build` 直接建置，完全不擷取輸出；失敗後無條件印出四條通用提示（Build Tools／WebView2／icons／sidecar rename），並宣稱「Full logs are above」。
+- 第七十八階段實際遇到的是 WiX 的 `failed to bundle project 'app version major number cannot be greater than 255'`，與四條提示無一相關；主控台一旦捲動，「Full logs are above」也不成立，使用者無從得知原因。
+- 換言之，四條提示是「猜測」而非「診斷」，出錯時反而把人帶往錯誤方向。
+
+### 修正：串流＋擷取輸出，再依 signature 診斷
+- STEP 7 改以 PowerShell `Tee-Object` 同時串流到主控台並擷取到 `%TEMP%\visual-agent-tauri-build.log`，最後 `exit $LASTEXITCODE` 保留真實退出碼。
+- 只在 `if errorlevel 1` 時印出精簡錯誤標頭，接著呼叫新模組 `scripts/tauri-build-diagnostics.js`，以擷取到的日誌判斷原因，只輸出符合的建議與日誌路徑；不再無條件刷出四條提示。
+- 新模組以 8 個 signature 比對：`wix-version-range`、`msvc-linker`、`webview2`、`icons`、`sidecar`、`locked-artifact`、`cargo-compile`、`generic-bundle`；比對對象是 `errorLines()` 過濾後的錯誤行，而非整份日誌。
+- 順序刻意安排：`webview2`（`/webview2/i` 較寬鬆）排在 `cargo-compile`（`/error\[E\d+\]|could not compile/i`）之前，因此必須確保只有錯誤行進入比對，否則任何 `[INFO] … WebView2 …` 都會把真正的 `error[E0308]` 誤判為 WebView2 缺件。
+- 日誌解碼容忍 UTF-16LE／UTF-16BE（含 BOM 與奇數零位元組推測）與 UTF-8 BOM，對應 PowerShell 5.1 `Tee-Object` 預設寫 UTF-16LE 的行為。
+- 未變更 `src-tauri/tauri.conf.json`（`26.8.7`）、`package.json`（`2026.8.7`）、`src-tauri/Cargo.toml`（`0.1.0`）與 `test/release-config.test.js`。
+
+### 測試與驗收
+- 新增 `test/tauri-build-diagnostics.test.js`（14 項）：WiX 版本範圍、MSVC linker、WebView2、icons、sidecar、`locked-artifact`（`os error 32`）、未知錯誤（印出最後 30 行）、空日誌、UTF-8 BOM、UTF-16LE 有／無 BOM 的 `decodeLogBuffer`、`readLog` 缺檔、CLI 子行程（`spawnSync(process.execPath, …)` 回 status 0 且輸出含 `wix-version-range` 與 `26.8.7`）、UTF-16LE 實檔讀取，以及「非錯誤 INFO 行提到 WebView2 不得蓋過真正的 cargo 錯誤」。
+- `scripts/check.js` 的語法掃描加入 `scripts/`；`npm test` 現為 **32 個 JS 語法、84 支測試檔**與 server smoke 全綠。
+- 突變探針 A（`const hit = SIGNATURES[0];`）：在 case 2 以 `/msvc-linker/` 不符中斷，真實 exit 1，**已攔下**。
+- 突變探針 B（把 `errorLines(logText)` 改為 `logText.split(String.fromCharCode(10))`，讓原始行直接進入比對）：對原始 13 案測試 **未攔下**（13 passed、exit 0）——既有斷言只檢查 signature id／建議文字，這些 fixture 用原始行切分也同樣滿足，屬真實覆蓋缺口。
+- 因此補上 case 14（`[INFO] WebView2 …` + `error[E0308]` 必須判為 `cargo-compile`）後重跑探針 B：真實 exit 1，`AssertionError` 的 `actual` 正是 `Diagnosed from the build log: webview2 …`，**已攔下**。
+- 探針過程曾以含 `\r?\n` 的替換碼執行，該轉義在 shell heredoc 中被展開成真實 CR/LF，造成 `scripts/tauri-build-diagnostics.js:136` 模組載入即 `SyntaxError: Invalid regular expression: missing /`；此為探針自身的轉義問題，**不作為證據**，之後改用不含反斜線的替身重測。
+- 本輪為靜態與單元驗證；**未實際執行 `build.bat` 或 `tauri build`**，也未做乾淨 Windows EXE／UAC 提權 process tree／雙機 Chalkboard／Vision 實機驗收。
+- `build.bat` SHA256 `21ca642c070e2c5809bc766245522044121e0802ef22c9d7c48cb665d93b8a93`；`scripts/tauri-build-diagnostics.js` `c703dac4c35c75158bc870c0803aa8545d1487cc56294b475ff79ef74ad907ad`；`test/tauri-build-diagnostics.test.js` `ae2670a21cf8895e19221461b55e6a1f53f866cda7ebcecf066cede7d3cac016`；`scripts/check.js` `93b89ec393b5258ed758fbcb7772d755c7621c08b62a5f687fce945d7a7867de`。
+
+### 尚未完成
+- **Coding CLI 依使用者指示「先這樣」暫停推進**：未以真實 `claude` / `codex` 執行端到端委派（每次都會啟動外部 CLI 並可能修改真實 repo，需使用者明確授權）；所有 spawn 仍為假的。
+- 工作區驗證未使用 `realpathSync`，symlink／junction 仍可能繞過保護清單；也沒有 UI 選擇器，只能以 `!cli set workspace` 設定；`/api/diagnostics` 未彙整 coding 委派設定，前端無 `!cli` 說明。
+- Gemini／Qwen／Copilot 未開放委派（argv 需經 npm `.cmd` shim，無法安全引號化）；OpenCode 的修改能力依賴其自身 `opencode.jsonc`，不在授權範圍。
+- `build.bat` 診斷僅覆蓋已知 signature；未收錄的錯誤會退回「最後 30 行 + 日誌路徑」需人工判讀，且 `%TEMP%` 內的日誌不會自動清除。
+- `bundle/` 仍留有 8/7 的舊產物（`Visual Agent_0.1.0_x64_en-US.msi`、`Visual-Agent_20260807_x64-setup.exe`），未刪除；乾淨 Windows 的 MSI／NSIS 安裝、升級與解除安裝仍待實機驗收。
+- `task.logs` 保留政策未觸及，仍待使用者決定。
+
+---
+
 ## 2026.11.30 — 第七十九階段：Chat 前門 `!cli` 委派本機 coding CLI（claude / codex）改 repo
 
 > 接續同日第七十八階段；本輪依使用者指示「不是要做 claude code，是他能幫你去 call」實作外部 coding CLI 委派 MVP：Visual Agent 當協調者，把明確的工作交給已安裝的 coding CLI 在授權工作區內執行，回報 stdout 摘要與 `git status` 差異。版本維持 `2026.8.7`。

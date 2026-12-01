@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * 最小 CI 守門：
- *   1) 語法門 — node --check 掃全部自研 JS（src / public / plugins）。
+ *   1) 語法門 — node --check 掃全部自研 JS（src / public / plugins / scripts）。
  *   2) 冒煙  — 起 server，打 /api/meta、/api/diagnostics，確認 success:true，再收掉。
  * 不依賴 Ollama / 網路 / 顯示卡，可在乾淨 runner 跑。
  * 用法：node scripts/check.js   （或 npm test）
@@ -30,6 +30,7 @@ function syntaxCheck() {
         path.join(ROOT, 'public', 'app.js'),
         path.join(ROOT, 'public', 'ui-security.js'),
         ...collectJs(path.join(ROOT, 'plugins')),
+        ...collectJs(path.join(ROOT, 'scripts')),
     ];
     console.log(`\n[1/3] 語法檢查 (${files.length} 個 JS 檔)`);
     let failed = 0;

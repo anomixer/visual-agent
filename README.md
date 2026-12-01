@@ -48,6 +48,7 @@ English: [README-en.md](./README-en.md)
 | AI 對話 | 支援 Ollama、本機 OpenAI-compatible API 與雲端 Provider |
 | Provider 設定 | 可設定 Provider、Base URL、API Key、OAuth 2.0 與模型名稱 |
 | 安全互動 | 採用 consent-before-action，先建議再由使用者確認執行 |
+| 本機 CLI 委派 | 以 `!cli` 把明確工作交給已登入的 claude / codex，回報輸出摘要與 git 差異 |
 | 工作日誌 | 即時顯示 SOP 執行輸出，進度類訊息會原地更新 |
 | 經驗庫 | 自動累積任務經驗摘要，支援搜尋、SOP 篩選與老司機備忘錄；已開啟的經驗詳情會隨語系切換立即更新。清單與聊天注入兩條讀取路徑都逐檔隔離：某個 `exp-YYYYMMDD.md` 實際是目錄、被鎖定或權限不足時，只跳過該檔並留下警告，其餘經驗仍正常顯示，重複輪詢不會整份失敗，聊天也不會因此失去全部經驗建議；全部檔都壞掉時顯示空清單而非錯誤 |
 | Chalkboard | 中央 Chalkboard支援粉筆塗寫、局部板擦、圖形、圖片放置、文字框與 PNG 匯出；AI draft 會拒絕晚回，Stop、Clear、換頁或直接編輯後不再覆蓋較新畫布，舊 draft 也不會再套到已切換或斷線的 remote session 畫布。遠端圖片的 revision、載入與去重狀態依 session 隔離；刪除 session 時會釋放追蹤資料、尚未套用的完整圖片與重試計時器，斷線但保留的 session 仍可阻擋重放 |
@@ -186,6 +187,35 @@ http://localhost:3210
 - 畫面與上次相同時，`/api/browser/session/snapshot?since=<snapshotHash>` 只回 `unchanged: true` 與雜湊，不重送數 MB 的 base64 圖片。伺服器每次輪詢仍會實際截圖，因此極長頁面的截圖耗時並未減少。
 - 在 Browser 啟動期間按 Stop，會作廢尚未完成的 launch／context／page 建立，並關閉晚建立的資源；Stop 清理期間再次啟動會等待清理並建立新 session，不會殘留舊瀏覽器或誤關新 session。
 
+### 委派本機 coding CLI（`!cli`）
+
+Visual Agent 不是 coding agent，也不內嵌模型；它可以把明確的工作交給你已經安裝、已經登入的 coding CLI，在授權的資料夾內執行，再把輸出摘要與 `git status` 差異回報給你。這條路徑不經 LLM、不載入 SOP，是 `/api/chat` 的確定性前門：指令一定被直接解析，不會被模型改寫。
+
+只有 `claude`（Claude Code）與 `codex`（Codex CLI）可以委派。`gemini`、`qwen`、`copilot` 只會被偵測並列出原因：它們的提示必須經 npm `.cmd` shim 以 argv 傳遞，無法安全引號化；`opencode` 的修改能力取決於它自己的 `opencode.jsonc`，不在本專案的授權範圍。
+
+在右側對話區直接輸入：
+
+| 指令 | 作用 |
+| --- | --- |
+| `!cli` / `!cli status` | 顯示偵測結果、已設定的工作區與代理 |
+| `!cli set workspace <絕對路徑>` | 設定授權工作區（必須是既有的絕對資料夾） |
+| `!cli set agent claude\|codex` | 指定要委派的 CLI；只有一個已偵測到時會自動選用 |
+| `!cli run <指示>` | 以唯讀模式委派 |
+| `!cli edit <指示>` | 允許該 CLI 修改工作區，只有你本人輸入才會開啟 |
+| `!cli <指示>` | 等同唯讀委派 |
+
+安全邊界：
+
+- 工作區必須是既有的絕對資料夾；UNC 路徑、磁碟根目錄，以及位於 `SystemRoot`、`Program Files`、`Program Files (x86)`、`ProgramData`、`APPDATA`、`LOCALAPPDATA` 之下的路徑一律拒絕。保護清單會先於存在性檢查，錯誤原因也一併回覆。
+- 提示一律經 stdin 傳入（`claude -p --output-format json`、`codex exec - --json --sandbox read-only|workspace-write`）。argv 只含固定參數，Windows 的 `.cmd` / `.bat` 以 `cmd.exe /d /s /c "<路徑>" <固定參數>` 啟動，你的文字永遠不會進入 cmd.exe。
+- 不提供任何繞過權限的旗標（`--dangerously-bypass-approvals-and-sandbox`、`--yolo`、`--auto`、`--allow-all` 等）。修改模式只在明確要求時開啟。
+- 每次呼叫上限 15 分鐘；逾時、或聊天按 Stop，都會以 `taskkill /PID <pid> /T /F` 結束整個程序樹。stdout 上限 256 KiB、stderr 64 KiB，對話回覆只截取 4000 字元。
+- 結束後執行 `git status --porcelain`，只回報相對執行前新增的變更行；不是 git repo 時會明確標示未檢查。
+- 設定存於 `%APPDATA%\visual-agent\coding-delegate.json`，預設關閉，採 temp + rename 原子寫入；`GET /api/coding/agents` 可取得 6 支 CLI 的偵測結果與目前設定。
+- 模型也能提出 `[ACTION:DELEGATE_CODE ...]`，但與其他系統變更動作一樣必須先經你確認才會執行；`!cli` 仍是主要的確定性入口。
+
+已知限制：工作區驗證不做 `realpathSync`，symlink / junction 仍可能繞過保護清單；目前沒有工作區選擇器或 App 內說明，只能用 `!cli set workspace` 設定；委派尚未以真實 CLI 做端到端驗收。
+
 ---
 
 ## 打包為 EXE
@@ -202,7 +232,7 @@ build.bat
 src-tauri\target\release\bundle\nsis\
 ```
 
-- Tauri bundle 版本與 `package.json` 對齊，並啟用相容現有 inline 資源的漸進式 CSP。
+- Tauri bundle 版本採曆年後兩碼（2026 → `26.8.7`、2027 → `27.x`），確保 WiX / MSI 可接受（`major ≤ 255`）；`package.json` 仍保留完整版本 `2026.8.7`，App 內顯示版本經 `/api/meta` 取自 `package.json`，`src-tauri/Cargo.toml` 維持 `0.1.0`。安裝檔名為 `Visual Agent_26.8.7_x64_en-US.msi` 與 `Visual Agent_26.8.7_x64-setup.exe`，並啟用相容現有 inline 資源的漸進式 CSP。
 - Node sidecar 的 `pkg.assets` 包含 SOP、Skills、Plugins 與 public 檔案；Chromium 仍不綁進安裝包。
 - 修改發佈設定後，仍應重新建置並在乾淨 Windows 驗收，不能只以 `npm test` 代表 EXE 已通過。
 

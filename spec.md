@@ -176,8 +176,9 @@ browser ──── public/index.html
 - **Browser 分頁快照不得重疊、亂序或整份重送**：`ensureBrowserSession()` 必須共用同一個進行中的開啟 promise，不得讓並行呼叫各自 `newContext()` 而洩漏前一組 page。`GET /api/browser/session/snapshot` 一律回 `snapshotHash`；帶 `?since=<上次收到的雜湊>` 且截圖位元組相同時只回 `unchanged: true` 與雜湊，不重送 base64。前端輪詢必須有 in-flight 守衛，使用者導覽 / 上一頁 / 重新載入期間以計數器暫停輪詢，且只有使用者操作可推進序號，晚到的舊快照不得覆蓋較新的導覽結果。伺服器每次輪詢仍會實際截圖，不得宣稱省下截圖成本。
 - **Browser Stop 必須作廢並回收晚建資源**：Stop 必須先遞增 session generation、等待 pending creation，再清理實際持有的 page／context／browser；launch、`newContext()`、`newPage()` 每個 await 後都須檢查 generation。資源在全部檢查通過前不得寫入共用 session；被作廢的 start 必須自行關閉其晚建立資源並回失敗。Stop 期間的新 start 必須等待清理後另開 session，不得加入已作廢的 launch，也不得被舊 Stop 關掉；重複 Stop 共用同一個清理 promise。
 - **OAuth cache 不得混用憑證**：token cache key 必須包含 token URL、client ID、client secret、scope、audience。
-- **桌面發佈設定不得漂移**：Tauri bundle version 必須等於 `package.json.version`；CSP 不得為 `null`。現階段因既有 inline script/style 保留 `unsafe-inline`，但 script 僅限 self，並禁止 object / frame / 外部表單送出。`pkg.assets` 必須包含 `sops/**/*`、`skills/**/*`、`plugins/**/*`、`public/**/*`。
+- **桌面發佈設定不得漂移**：Tauri bundle version 採曆年後兩碼（2026 → `26.8.7`、2027 → `27.x`），確保 WiX / MSI 可接受（`major ≤ 255`）且逐年單調遞增；`package.json.version` 保留完整曆法版本（`2026.8.7`），App 內顯示版本經 `/api/meta` 取自 `package.json`，`src-tauri/Cargo.toml` 維持 `0.1.0`。`test/release-config.test.js` 驗證 `bundleMajor ≤ 255`，不得改回要求 bundle 與 `package.json` 完全相等。CSP 不得為 `null`。現階段因既有 inline script/style 保留 `unsafe-inline`，但 script 僅限 self，並禁止 object / frame / 外部表單送出。`pkg.assets` 必須包含 `sops/**/*`、`skills/**/*`、`plugins/**/*`、`public/**/*`。
 - **API Key**：供設定視窗回填與儲存，故 `GET /api/llm/config` 回傳完整值；LAN 暴露面由 loopback 綁定阻絕，本機瀏覽器跨來源讀取由 Origin 檢查與 token 阻絕。不得以 mask 回傳導致設定視窗把真 key 覆寫成遮罩值。
+- **本機 coding CLI 委派必須是確定性前門且受 consent 約束**：`!cli` 由 `/api/chat` 直接解析，不得呼叫 LLM、不得載入 SOP、不得落入 Browser／硬體分支，回覆固定為 `{ success, reply, suggestions: [], task: false, llmUsed: false, coding }`，設定或執行失敗一律轉為可讀的本地化字串，不得變成 500。模型提案的 `DELEGATE_CODE` 屬 `SYSTEM_CHANGING_ACTION`，必須先回 `pendingActions`，經一次性 `approvedActionId` 確認後才以已批准參數執行。只有 `claude` 與 `codex` 開放委派；`gemini`／`qwen`／`copilot` 僅偵測陳列（提示必須經 npm `.cmd` shim 以 argv 傳遞，無法安全引號化），`opencode` 僅偵測陳列（修改能力依賴其自身 `opencode.jsonc`，不在授權範圍）。提示一律走 stdin（`claude -p --output-format json`、`codex exec - --json --sandbox read-only|workspace-write`），argv 只含靜態參數；Windows `.cmd`／`.bat` 以 `cmd.exe /d /s /c "<path>" <static args>` 啟動，使用者文字永不進入 cmd.exe。不得提供 permission-bypass 旗標（`--dangerously-bypass-approvals-and-sandbox`、`--yolo`、`--auto`、`--allow-all` 等）；edit 模式只在使用者明確輸入 `!cli edit` 或批准 `DELEGATE_CODE mode="edit"` 時開啟。工作區必須是既存的絕對資料夾，且必須先完成保護清單檢查（拒絕 UNC、磁碟根目錄、`SystemRoot`、`Program Files`、`Program Files (x86)`、`ProgramData`、`APPDATA`、`LOCALAPPDATA`）再檢查存在性；不做 `realpathSync`，symlink／junction 可繞過保護清單屬已知限制。每次呼叫上限 15 分鐘，逾時或聊天 Stop 必須以 `taskkill.exe /PID <pid> /T /F` 終止程序樹；stdout 上限 256 KiB，stderr 上限 64 KiB。結束後以 `git status --porcelain` 只回報相對執行前的新增差異，非 git repo 必須明確標示未檢查。設定存於 `%APPDATA%\visual-agent\coding-delegate.json`，預設關閉、丟棄未知鍵、以 tmp + rename 原子寫入。
 
 ---
 
@@ -185,6 +186,7 @@ browser ──── public/index.html
 
 - 除 `GET /api/meta` 外，下表及其他 `/api/*` 端點均須帶 `X-Visual-Agent-Token`；token 由 `/api/meta.localApiToken` 提供。
 - `POST /api/chat` 可接收 `localChatSessionId`、`agentRunId`、`approvedActionId` 與 `chalkboard`。AI 提出的系統變更動作以 `pendingActions` 回傳；使用者確認後重新送 `/api/chat`，只帶同一 session、history 與一次性 `approvedActionId`。帶 `approvedActionId` 時後端必須忽略 request 的 `message` 與 Chalkboard，直接執行 store 內的原始 ACTION；前端不得改送另一段 ACTION 取代原批准內容。
+- `POST /api/chat` 的 `!cli` 前門（本機 coding CLI 委派）不經 LLM、不載入 SOP、不進 Browser／硬體分支，回覆固定為 `{ success, reply, suggestions: [], task: false, llmUsed: false, coding }`。
 
 | Method | Path | 功能 |
 |--------|------|------|
@@ -210,6 +212,7 @@ browser ──── public/index.html
 | GET | `/api/remote/profile` | 取得本機遠端身分 profile |
 | POST | `/api/remote/profile` | 更新本機遠端身分 profile；已知欄位非字串時回 400 JSON，寫入前正規化並只保留 5 個已知鍵 |
 | GET | `/api/remote/state` | 遠端 session 與待確認邀請（`pendingApprovals` 僅 7 欄摘要）；`?since=` 與目前版本相同時只回 `unchanged` |
+| GET | `/api/coding/agents` | 偵測 `claude` / `codex` / `gemini` / `qwen` / `copilot` / `opencode` 與委派設定（工作區、代理、`canDelegate`） |
 
 ---
 
