@@ -1,6 +1,6 @@
 ﻿# Visual Agent Beta
 
-> Current version: **2026.8.7** · Website: https://anomixer.github.io/visual-agent/
+> Current version: **2026.11.30** · Website: https://anomixer.github.io/visual-agent/
 
 > [!NOTE]
 > **This program is currently recommended as a public preview release candidate.** It already handles the main local Agent workflow, but it can still fail because of the model, Browser runtime, Windows permissions, or network state. Please confirm the task details before making system changes.
@@ -232,7 +232,7 @@ This script installs the required environment and builds the Tauri desktop app. 
 src-tauri\target\release\bundle\nsis\
 ```
 
-- The Tauri bundle version uses the calendar year's last two digits (2026 → `26.8.7`, 2027 → `27.x`) so WiX / MSI accepts it (`major ≤ 255`); `package.json` keeps the full `2026.8.7`, the in-app version comes from `/api/meta` (sourced from `package.json`), and `src-tauri/Cargo.toml` stays `0.1.0`. Artifacts are `Visual Agent_26.8.7_x64_en-US.msi` and `Visual Agent_26.8.7_x64-setup.exe`. This goes with an incremental CSP that remains compatible with the existing inline resources.
+- The Tauri bundle version uses the calendar year's last two digits (2026 → `26.11.30`, 2027 → `27.x`) so WiX / MSI accepts it (`major ≤ 255`); `package.json` keeps the full `2026.11.30`, the in-app version comes from `/api/meta` (sourced from `package.json`), and `src-tauri/Cargo.toml` stays `0.1.0`. Artifacts are `Visual Agent_26.11.30_x64_en-US.msi` and `Visual Agent_26.11.30_x64-setup.exe`. This goes with an incremental CSP that remains compatible with the existing inline resources.
 - The Node sidecar's `pkg.assets` includes SOPs, Skills, Plugins, and public files; Chromium is still excluded from the installer.
 - After changing release settings, rebuild and validate on clean Windows. `npm test` alone does not prove that the EXE works.
 
@@ -520,4 +520,4 @@ If you have a better approach, feel free to open an issue, submit a PR, or share
 
 - Development log: [agents.md](./agents.md)
 - Product spec: [spec.md](./spec.md)
-- Current package version: `2026.8.7`
+- Current package version: `2026.11.30`

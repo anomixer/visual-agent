@@ -1,6 +1,6 @@
 ﻿# Visual Agent Beta
 
-> 當前版本：**2026.8.7** · 官方網站：https://anomixer.github.io/visual-agent/
+> 當前版本：**2026.11.30** · 官方網站：https://anomixer.github.io/visual-agent/
 
 > [!NOTE]
 > **本程式目前建議視為 public preview 候選版本**。它已能完成主要本地 Agent 工作流，但仍可能因模型、Browser runtime、Windows 權限或網路狀態而失敗。執行系統變更前請先確認任務內容。
@@ -232,7 +232,7 @@ build.bat
 src-tauri\target\release\bundle\nsis\
 ```
 
-- Tauri bundle 版本採曆年後兩碼（2026 → `26.8.7`、2027 → `27.x`），確保 WiX / MSI 可接受（`major ≤ 255`）；`package.json` 仍保留完整版本 `2026.8.7`，App 內顯示版本經 `/api/meta` 取自 `package.json`，`src-tauri/Cargo.toml` 維持 `0.1.0`。安裝檔名為 `Visual Agent_26.8.7_x64_en-US.msi` 與 `Visual Agent_26.8.7_x64-setup.exe`，並啟用相容現有 inline 資源的漸進式 CSP。
+- Tauri bundle 版本採曆年後兩碼（2026 → `26.11.30`、2027 → `27.x`），確保 WiX / MSI 可接受（`major ≤ 255`）；`package.json` 仍保留完整版本 `2026.11.30`，App 內顯示版本經 `/api/meta` 取自 `package.json`，`src-tauri/Cargo.toml` 維持 `0.1.0`。安裝檔名為 `Visual Agent_26.11.30_x64_en-US.msi` 與 `Visual Agent_26.11.30_x64-setup.exe`，並啟用相容現有 inline 資源的漸進式 CSP。
 - Node sidecar 的 `pkg.assets` 包含 SOP、Skills、Plugins 與 public 檔案；Chromium 仍不綁進安裝包。
 - 修改發佈設定後，仍應重新建置並在乾淨 Windows 驗收，不能只以 `npm test` 代表 EXE 已通過。
 
@@ -521,4 +521,4 @@ Chalkboard 附件會以裁切後 PNG 傳送；目前文字模型不支援辨識�
 
 - 開發日誌請見 [agents.md](./agents.md)。
 - 產品規格請見 [spec.md](./spec.md)。
-- 目前套件版本：`2026.8.7`。
+- 目前套件版本：`2026.11.30`。

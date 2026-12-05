@@ -36,7 +36,7 @@
 
 ### 尚未完成
 - 未在乾淨 Windows 實機安裝新的 MSI／NSIS 驗收安裝、升級與解除安裝（沿用第七十八階段遺留項）。
-- `v20261130` 的 prerelease 標記未變更；若要轉為正式版需另行授權。
+- `v20261130` 已移除 prerelease 標記並設為 Latest。
 - `%TEMP%` 的清空只是當下快照；之後再執行 `build.bat` 仍會重寫 `visual-agent-tauri-build.log`，目前沒有自動清理機制。
 
 ---

@@ -1,7 +1,7 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
   "productName": "Visual Agent",
-  "version": "26.8.7",
+  "version": "26.11.30",
   "identifier": "com.visual.agent",
   "build": {
     "frontendDist": "../public",
